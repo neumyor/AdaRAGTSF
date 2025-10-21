@@ -1,6 +1,11 @@
 import os
 import torch
 from models import RAFT
+from models import Baseline
+from models import BaselineNR
+from models import PhaseFormer
+from models import PhaseFormerRA
+from models import TimeRAF
 
 
 class Exp_Basic(object):
@@ -8,6 +13,11 @@ class Exp_Basic(object):
         self.args = args
         self.model_dict = {
             'RAFT': RAFT,
+            'Baseline': Baseline,
+            'BaselineNR': BaselineNR,
+            'PhaseFormer': PhaseFormer,
+            'PhaseFormerRA': PhaseFormerRA,
+            'TimeRAF': TimeRAF,
         }
 
         self.device = self._acquire_device()

@@ -12,6 +12,12 @@ import numpy as np
 import copy
 from utils.dtw_metric import dtw,accelerated_dtw
 from utils.augmentation import run_augmentation,run_augmentation_single
+import logging
+import sys
+
+logger = logging.getLogger(__name__)
+# Models that use retrieval/memory precomputation and custom forward signature
+RETRIEVAL_MODELS = {"RAFT", "Baseline", "BaselineNR", "PhaseFormerRA", "TimeRAF"}
 
 warnings.filterwarnings('ignore')
 
@@ -19,6 +25,78 @@ warnings.filterwarnings('ignore')
 class Exp_Long_Term_Forecast(Exp_Basic):
     def __init__(self, args):
         super(Exp_Long_Term_Forecast, self).__init__(args)
+
+    def _init_logger(self, log_path: str):
+        """Initialize file logger to the given path (idempotent)."""
+        global logger
+        if not log_path:
+            return
+        # Ensure parent directory exists
+        try:
+            parent = os.path.dirname(log_path)
+            if parent and not os.path.exists(parent):
+                os.makedirs(parent, exist_ok=True)
+        except Exception:
+            pass
+        logger.setLevel(logging.INFO)
+        # Remove existing FileHandlers to avoid duplicate writes
+        for h in list(logger.handlers):
+            if isinstance(h, logging.FileHandler):
+                logger.removeHandler(h)
+                try:
+                    h.close()
+                except Exception:
+                    pass
+        fh = logging.FileHandler(log_path)
+        fmt = logging.Formatter(fmt='%(asctime)s - %(levelname)s - %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
+        fh.setFormatter(fmt)
+        logger.addHandler(fh)
+
+    # --- Tee stdout/stderr to both console and a log file ---
+    class _Tee:
+        def __init__(self, fp, orig):
+            self.fp = fp
+            self.orig = orig
+        def write(self, data):
+            try:
+                self.fp.write(data)
+            except Exception:
+                pass
+            try:
+                self.orig.write(data)
+            except Exception:
+                pass
+        def flush(self):
+            try:
+                self.fp.flush()
+            except Exception:
+                pass
+            try:
+                self.orig.flush()
+            except Exception:
+                pass
+
+    def _open_tee(self, log_path: str):
+        if not log_path:
+            return
+        parent = os.path.dirname(log_path)
+        if parent and not os.path.exists(parent):
+            os.makedirs(parent, exist_ok=True)
+        self._log_fp = open(log_path, 'a')
+        self._orig_stdout = sys.stdout
+        self._orig_stderr = sys.stderr
+        sys.stdout = self._Tee(self._log_fp, self._orig_stdout)
+        sys.stderr = self._Tee(self._log_fp, self._orig_stderr)
+
+    def _close_tee(self):
+        try:
+            if hasattr(self, '_log_fp') and self._log_fp:
+                sys.stdout = getattr(self, '_orig_stdout', sys.__stdout__)
+                sys.stderr = getattr(self, '_orig_stderr', sys.__stderr__)
+                self._log_fp.close()
+                self._log_fp = None
+        except Exception:
+            pass
 
     def _build_model(self):
         model = self.model_dict[self.args.model].Model(self.args).float()
@@ -29,9 +107,12 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         train_data, train_loader = self._get_data(flag='train')
         vali_data, vali_loader = self._get_data(flag='val')
         test_data, test_loader = self._get_data(flag='test')
-        
-        model.prepare_dataset(train_data, vali_data, test_data)
-        
+
+        # Conditionally prepare retrieval datasets if the model supports it
+        backend = model.module if isinstance(model, nn.DataParallel) else model
+        if hasattr(backend, 'prepare_dataset') and callable(getattr(backend, 'prepare_dataset')):
+            backend.prepare_dataset(train_data, vali_data, test_data)
+
         return model
 
     def _get_data(self, flag):
@@ -61,7 +142,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 dec_inp = torch.zeros_like(batch_y[:, -self.args.pred_len:, :]).float()
                 dec_inp = torch.cat([batch_y[:, :self.args.label_len, :], dec_inp], dim=1).float().to(self.device)
                 # encoder - decoder
-                if self.args.model == 'RAFT':
+                if self.args.model in RETRIEVAL_MODELS:
                     outputs = self.model(batch_x, index, mode='valid')
                 else:
                     if self.args.use_amp:
@@ -89,14 +170,29 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         vali_data, vali_loader = self._get_data(flag='val')
         test_data, test_loader = self._get_data(flag='test')
 
-        path = os.path.join(self.args.checkpoints, setting)
-        if not os.path.exists(path):
-            os.makedirs(path)
+        # Determine experiment directory (log_root/log_dir + setting) and checkpoints path
+        exp_dir = self.args.log_dir if getattr(self.args, 'log_dir', '') else os.path.join(self.args.log_root, setting)
+        if not os.path.exists(exp_dir):
+            os.makedirs(exp_dir, exist_ok=True)
+        ckpt_dir = os.path.join(exp_dir, 'checkpoints')
+        if not os.path.exists(ckpt_dir):
+            os.makedirs(ckpt_dir, exist_ok=True)
+
+        # Setup logger and tee to file (EXP_DIR/log.txt)
+        log_path = os.path.join(exp_dir, 'log.txt')
+        self._init_logger(log_path)
+        self._open_tee(log_path)
 
         time_now = time.time()
 
         train_steps = len(train_loader)
 #         early_stopping = EarlyStopping(patience=self.args.patience, verbose=True)
+
+        # If model signals not to train (e.g., all params frozen), skip training
+        backend = self.model.module if isinstance(self.model, nn.DataParallel) else self.model
+        if hasattr(backend, 'should_train') and not getattr(backend, 'should_train'):
+            print('Model parameters are all frozen. Skipping training and running test directly.')
+            return self.test(setting)
 
         model_optim = self._select_optimizer()
         criterion = self._select_criterion()
@@ -126,8 +222,17 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 dec_inp = torch.cat([batch_y[:, :self.args.label_len, :], dec_inp], dim=1).float().to(self.device)
 
                 # encoder - decoder
-                if self.args.model == 'RAFT':
-                    outputs = self.model(batch_x, index, mode='train')
+                if self.args.model in RETRIEVAL_MODELS:
+                    # Prefer passing y_true if the model supports it
+                    try:
+                        outputs = self.model(batch_x, index, mode='train', y_true=batch_y)
+                    except TypeError:
+                        outputs = self.model(batch_x, index, mode='train')
+                    # Allow models like TimeRAF to return (y_hat, aux_loss)
+                    if isinstance(outputs, (list, tuple)) and len(outputs) == 2:
+                        outputs, aux_loss = outputs
+                    else:
+                        aux_loss = 0.0
                 else:
                     if self.args.use_amp:
                         with torch.cuda.amp.autocast():
@@ -139,6 +244,11 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 outputs = outputs[:, -self.args.pred_len:, f_dim:]
                 batch_y = batch_y[:, -self.args.pred_len:, f_dim:].to(self.device)
                 loss = criterion(outputs, batch_y)
+                # Add auxiliary rerank loss if provided
+                if isinstance(aux_loss, torch.Tensor):
+                    loss = loss + aux_loss
+                elif isinstance(aux_loss, (float, int)) and aux_loss != 0.0:
+                    loss = loss + torch.tensor(aux_loss, device=self.device, dtype=loss.dtype)
                 train_loss.append(loss.item())
 
                 if (i + 1) % 100 == 0:
@@ -172,18 +282,30 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 best_model = copy.deepcopy(self.model)
                 best_valid_loss = vali_loss
                 
-        best_model_path = path + '/' + 'checkpoint.pth'
+        best_model_path = os.path.join(ckpt_dir, 'checkpoint.pth')
         torch.save(best_model.state_dict(), best_model_path)
-#         self.model.load_state_dict(torch.load(best_model_path))
+        # Note: we keep best_model in-memory for returning
+
+        # Close tee
+        self._close_tee()
 
 #         return self.model
         return best_model
 
     def test(self, setting, test=0):
         test_data, test_loader = self._get_data(flag='test')
+        # Always determine EXP_DIR and setup logger for test
+        exp_dir = self.args.log_dir if getattr(self.args, 'log_dir', '') else os.path.join(self.args.log_root, setting)
+        if not os.path.exists(exp_dir):
+            os.makedirs(exp_dir, exist_ok=True)
+        ckpt_dir = os.path.join(exp_dir, 'checkpoints')
+        log_path = os.path.join(exp_dir, 'log.txt')
+        self._init_logger(log_path)
+        self._open_tee(log_path)
         if test:
-            print('loading model')
-            self.model.load_state_dict(torch.load(os.path.join('./checkpoints/' + setting, 'checkpoint.pth')))
+            load_dir = ckpt_dir
+            print('loading model from', load_dir)
+            self.model.load_state_dict(torch.load(os.path.join(load_dir, 'checkpoint.pth')))
 
         preds = []
         trues = []
@@ -204,7 +326,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 dec_inp = torch.zeros_like(batch_y[:, -self.args.pred_len:, :]).float()
                 dec_inp = torch.cat([batch_y[:, :self.args.label_len, :], dec_inp], dim=1).float().to(self.device)
                 # encoder - decoder
-                if self.args.model == 'RAFT':
+                if self.args.model in RETRIEVAL_MODELS:
                     outputs = self.model(batch_x, index, mode='test')
                 else:
                     if self.args.use_amp:
@@ -248,7 +370,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         print('test shape:', preds.shape, trues.shape)
 
         # result save
-        folder_path = './results/' + setting + '/'
+        folder_path = os.path.join(exp_dir, 'results') + '/'
         if not os.path.exists(folder_path):
             os.makedirs(folder_path)
         
@@ -280,5 +402,13 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         np.save(folder_path + 'metrics.npy', np.array([mae, mse, rmse, mape, mspe]))
         np.save(folder_path + 'pred.npy', preds)
         np.save(folder_path + 'true.npy', trues)
+
+        logger.info(f"Dataset: {self.args.data}, Model: {self.args.model}, "
+                    f"Seq_len: {self.args.seq_len}, Pred_len: {self.args.pred_len}, "
+                    f"MSE: {mse:.4f}, MAE: {mae:.4f}, RMSE: {rmse:.4f}")
+
+        # Close tee
+        self._close_tee()
+            
 
         return

@@ -2,7 +2,9 @@
 data/
 checkpoints/
 results/
+STD-MAE/
 test_results/
+logs/
 result_*.txt
 
 # Byte-compiled / optimized / DLL files

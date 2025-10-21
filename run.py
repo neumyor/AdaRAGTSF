@@ -1,3 +1,23 @@
+"""
+RAFT模型训练和测试的主入口脚本
+
+该脚本提供了RAFT模型的完整训练和测试流程，支持：
+- 命令行参数配置
+- 随机种子设置以确保实验可重复性
+- 模型训练和测试的完整流程
+- 多次实验运行支持
+
+使用方法：
+    python run.py --data ETTh1 --seq_len 96 --pred_len 96
+
+主要参数：
+    --data: 数据集名称
+    --seq_len: 输入序列长度
+    --pred_len: 预测序列长度
+    --n_period: 周期数量
+    --topk: Top-K检索数量
+"""
+
 import argparse
 import os
 import torch
@@ -7,6 +27,7 @@ import random
 import numpy as np
 
 if __name__ == '__main__':
+    # 设置随机种子以确保实验的可重复性
     fix_seed = 0
     random.seed(fix_seed)
     np.random.seed(fix_seed)
@@ -14,7 +35,8 @@ if __name__ == '__main__':
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-    parser = argparse.ArgumentParser(description='TimesNet')
+    # 创建命令行参数解析器
+    parser = argparse.ArgumentParser(description='RAFT: Retrieval-Augmented Forecasting of Time-series')
 
     # basic config
     parser.add_argument('--task_name', type=str, default='long_term_forecast',
@@ -22,7 +44,7 @@ if __name__ == '__main__':
     parser.add_argument('--is_training', type=int, default=1, help='status')
     parser.add_argument('--model_id', type=str, default='temp', help='model id')
     parser.add_argument('--model', type=str, default='RAFT',
-                        help='model name, options: [RAFT]')
+                        help='model name, options: [RAFT, Baseline, BaselineNR, PhaseFormer, PhaseFormerRA, TimeRAF]')
 
     # data loader
     parser.add_argument('--data', type=str, required=True, default='ETTh1', help='dataset type')
@@ -33,7 +55,8 @@ if __name__ == '__main__':
     parser.add_argument('--target', type=str, default='OT', help='target feature in S or MS task')
     parser.add_argument('--freq', type=str, default='h',
                         help='freq for time features encoding, options:[s:secondly, t:minutely, h:hourly, d:daily, b:business days, w:weekly, m:monthly], you can also use more detailed freq like 15min or 3h')
-    parser.add_argument('--checkpoints', type=str, default='./checkpoints/', help='location of model checkpoints')
+    parser.add_argument('--log_root', type=str, default='./logs', help='root directory for experiment logs and checkpoints')
+    parser.add_argument('--log_dir', type=str, default='', help='explicit experiment directory under which log.txt and checkpoints/ reside')
 
     # forecasting task
     parser.add_argument('--seq_len', type=int, default=96, help='input sequence length')
@@ -91,8 +114,32 @@ if __name__ == '__main__':
     )
     parser.add_argument(
         '--topm', type=int, default=20,
-        help='Number of Retrievals'
+        help='Number of Retrievals (legacy)'
     )
+    # For TimeRAF and other components that expect `topk` explicitly
+    parser.add_argument(
+        '--topk', type=int, default=20,
+        help='Top-K for retrieval (used by TimeRAF)'
+    )
+
+    # normalization options for BaselineNR
+    parser.add_argument('--norm_eps', type=float, default=1e-6, help='epsilon for normalization std clamp')
+    parser.add_argument('--norm_per_channel', type=int, default=1, help='1: per-channel zscore, 0: overall')
+
+    # PhaseFormerRA options
+    parser.add_argument('--phaseformer_ckpt', type=str, default='/home/niuyiming/RAFT/checkpoints/long_term_forecast_temp_PhaseFormer_ETTh1_ftM_sl96_ll48_pl96_dm512_nh8_el2_dl1_df2048_expand2_dc4_fc1_ebtimeF_dtTrue_test_0/checkpoint.pth', help='path to trained PhaseFormer checkpoint')
+    parser.add_argument('--freeze_phaseformer', type=int, default=1, help='freeze PhaseFormer weights in PhaseFormerRA')
+
+    # TimeRAF options
+    parser.add_argument('--grad_to_reranker', type=int, default=1, help='1: main loss updates reranker via alpha; 0: block')
+
+    # PhaseFormer hyperparameters
+    parser.add_argument('--latent_dim', type=int, default=128, help='PhaseFormer latent dimension D')
+    parser.add_argument('--phase_layers', type=int, default=1, help='Number of cross-phase routing layers')
+    parser.add_argument('--phase_encoder_hidden', type=int, default=16, help='Hidden size of phase encoder MLP')
+    parser.add_argument('--predictor_hidden', type=int, default=32, help='Hidden size of phase predictor MLP')
+    parser.add_argument('--phase_num_routers', type=int, default=4, help='Number of routers used in routing attention')
+    parser.add_argument('--phase_attn_heads', type=int, default=4, help='Number of attention heads in routing attention')
 
     # optimization
     parser.add_argument('--num_workers', type=int, default=10, help='data loader num workers')
@@ -100,10 +147,10 @@ if __name__ == '__main__':
     parser.add_argument('--train_epochs', type=int, default=10, help='train epochs')
     parser.add_argument('--batch_size', type=int, default=32, help='batch size of train input data')
     parser.add_argument('--patience', type=int, default=10, help='early stopping patience')
-    parser.add_argument('--learning_rate', type=float, default=0.0001, help='optimizer learning rate')
+    parser.add_argument('--learning_rate', type=float, default=0.001, help='optimizer learning rate')
     parser.add_argument('--des', type=str, default='test', help='exp description')
     parser.add_argument('--loss', type=str, default='MSE', help='loss function')
-    parser.add_argument('--lradj', type=str, default='type1', help='adjust learning rate')
+    parser.add_argument('--lradj', type=str, default='none', help='adjust learning rate')
     parser.add_argument('--use_amp', action='store_true', help='use automatic mixed precision training', default=False)
 
     # GPU
@@ -142,6 +189,16 @@ if __name__ == '__main__':
     parser.add_argument('--extra_tag', type=str, default="", help="Anything extra")
 
     args = parser.parse_args()
+    # Unify top-K: prefer topk; keep topm for legacy scripts
+    try:
+        if hasattr(args, 'topk') and hasattr(args, 'topm'):
+            # If both provided, argparse cannot tell which user set; prefer topk value
+            # Ensure downstream configs always see topk
+            setattr(args, 'topk', args.topk if args.topk is not None else args.topm)
+            # Keep topm equal to topk for any legacy references
+            setattr(args, 'topm', args.topk)
+    except Exception:
+        pass
     # args.use_gpu = True if torch.cuda.is_available() and args.use_gpu else False
     args.use_gpu = True if torch.cuda.is_available() else False
 
