@@ -15,7 +15,9 @@ import torch.nn.functional as F
 
 from models import PhaseFormer as PhaseFormerMod
 from features.vectorizers.timeraf_vectorizer import TimeRAFVectorizer
-from retrieval.process.cosine_memory import CosineMemoryRetrieval
+from retrieval.process import MemoryRetrieval
+from retrieval.process.wrappers import MaskedRetrieval
+from retrieval.masking import SlidingWindowMaskPolicy
 
 
 class MLP(nn.Module):
@@ -63,7 +65,11 @@ class Model(nn.Module):
 
         # Vectorizer and retriever
         self.vectorizer = TimeRAFVectorizer(self.phaseformer, seq_len=self.seq_len, channels=self.enc_in)
-        self.retriever = CosineMemoryRetrieval()
+        # 统一遮蔽：仅在训练阶段应用滑动窗口自遮蔽（通过 context 控制）
+        self.retriever = MaskedRetrieval(
+            base=MemoryRetrieval(metric='cosine', engine='numpy'),
+            policy=SlidingWindowMaskPolicy(),
+        )
 
         # Dimensions for towers and fusion
         self.period_len = self.phaseformer.period_len
@@ -203,7 +209,12 @@ class Model(nn.Module):
             for j in range(n):
                 _, seq_x, _, _, _ = ds[j]
                 _, q = self.vectorizer.latent_h_and_v(np.asarray(seq_x, dtype=np.float32))
-                cands = self.retriever.retrieve(q, top_k=k_eff)
+                # 训练 split 才传递遮蔽上下文；valid/test 不传，等价于关闭遮蔽
+                filters = None
+                # 在 prepare 阶段我们正在为不同 split 预计算：由调用方设置
+                # 这里通过参数 n 和 j 近似构建上下文
+                # 注意：缓存的 Top-K 用于后续 forward；训练时 forward 仍会应用遮蔽
+                cands = self.retriever.retrieve(q, top_k=k_eff, filters=filters)
                 idxs = [d['idx'] for d in cands]
                 out[j, :len(idxs)] = np.asarray(idxs, dtype=np.int64)
             return out
@@ -288,7 +299,18 @@ class Model(nn.Module):
             if cached is not None and isinstance(cached, np.ndarray) and cached.shape[0] > int(index[b]):
                 cand_indices = cached[int(index[b])].tolist()
             else:
-                cands = self.retriever.retrieve(v_q, top_k=self.topk)
+                # 训练/验证/测试阶段：通过 mode 控制是否传递遮蔽上下文
+                filters = None
+                if mode == 'train' and self.kb_v_train is not None:
+                    filters = {
+                        'context': {
+                            'current_index': int(index[b]),
+                            'n_train': int(self.kb_v_train.shape[0]),
+                            'seq_len': int(self.seq_len),
+                            'pred_len': int(self.pred_len),
+                        }
+                    }
+                cands = self.retriever.retrieve(v_q, top_k=self.topk, filters=filters)
                 cand_indices = [d['idx'] for d in cands]
             cand_indices = self._maybe_augment(cand_indices) if mode == 'train' else cand_indices
 

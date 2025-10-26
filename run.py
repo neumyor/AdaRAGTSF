@@ -122,6 +122,23 @@ if __name__ == '__main__':
         help='Top-K for retrieval (used by TimeRAF)'
     )
 
+    # Retrieval backend options
+    parser.add_argument('--retrieval_backend', type=str, default='default',
+                        help='retrieval backend: [default|faiss|mse|cosine|torch]')
+    parser.add_argument('--faiss_index', type=str, default='ivf_flat',
+                        help='faiss index type: [flat|ivf_flat|ivf_pq]')
+    parser.add_argument('--faiss_metric', type=str, default='l2',
+                        help='faiss metric: [l2|ip] (ip with normalized vectors equals cosine)')
+    parser.add_argument('--faiss_nlist', type=int, default=4096, help='faiss IVF nlist')
+    parser.add_argument('--faiss_nprobe', type=int, default=16, help='faiss IVF nprobe at query time')
+    parser.add_argument('--faiss_pq_m', type=int, default=64, help='faiss PQ m (subquantizers)')
+    parser.add_argument('--faiss_pq_bits', type=int, default=8, help='faiss PQ bits per code')
+
+    # Candidate weighting options (model-level). Used by RAFT to convert raw distances/similarities
+    # from retrieval candidates into a probability-like weight via softmax.
+    parser.add_argument('--candidate_weight_tau', type=float, default=0.1,
+                        help='Temperature τ for candidate softmax weighting at model-level (e.g., RAFT)')
+
     # normalization options for BaselineNR
     parser.add_argument('--norm_eps', type=float, default=1e-6, help='epsilon for normalization std clamp')
     parser.add_argument('--norm_per_channel', type=int, default=1, help='1: per-channel zscore, 0: overall')
@@ -154,8 +171,13 @@ if __name__ == '__main__':
     parser.add_argument('--use_amp', action='store_true', help='use automatic mixed precision training', default=False)
 
     # GPU
+    from argparse import BooleanOptionalAction
     parser.add_argument('--use_gpu', type=bool, default=True, help='use gpu')
-    parser.add_argument('--gpu', type=int, default=0, help='gpu')
+    parser.add_argument('--gpu', type=int, default=None, help='gpu id to use; overrides auto if provided')
+    parser.add_argument('--gpu_auto', action=BooleanOptionalAction, default=True,
+                        help='auto-pick least busy GPU; use --no-gpu_auto to disable')
+    parser.add_argument('--strict_physical_device', action=BooleanOptionalAction, default=False,
+                        help='verify selected physical GPU ordinal is valid; use --no-strict_physical_device to disable')
     parser.add_argument('--use_multi_gpu', action='store_true', help='use multiple gpus', default=False)
     parser.add_argument('--devices', type=str, default='0,1,2,3', help='device ids of multile gpus')
 
@@ -202,13 +224,62 @@ if __name__ == '__main__':
     # args.use_gpu = True if torch.cuda.is_available() and args.use_gpu else False
     args.use_gpu = True if torch.cuda.is_available() else False
 
-    print(torch.cuda.is_available())
+    # Centralized GPU selection
+    def _auto_pick_gpu(default: int = 0) -> int:
+        try:
+            import subprocess, json
+            query = subprocess.check_output([
+                'nvidia-smi',
+                '--query-gpu=index,memory.used,memory.total,utilization.gpu',
+                '--format=csv,noheader,nounits'
+            ], stderr=subprocess.DEVNULL).decode().strip().split('\n')
+            stats = []
+            for line in query:
+                parts = [p.strip() for p in line.split(',')]
+                if len(parts) < 4:
+                    continue
+                idx, mem_used, mem_total, util = int(parts[0]), float(parts[1]), float(parts[2]), float(parts[3])
+                load = 0.7 * (mem_used / max(mem_total, 1.0)) + 0.3 * (util / 100.0)
+                stats.append((load, idx))
+            if not stats:
+                return default
+            stats.sort(key=lambda x: x[0])
+            return stats[0][1]
+        except Exception:
+            return default
+
+    # Centralized and authoritative device selection (single place)
+    if args.use_gpu and torch.cuda.is_available():
+        # Resolve gpu id
+        if args.gpu is None:
+            if getattr(args, 'gpu_auto', False):
+                args.gpu = _auto_pick_gpu(0)
+            else:
+                env_gpu = os.environ.get('GPU_ID')
+                if env_gpu is not None and env_gpu.strip() != '':
+                    try:
+                        args.gpu = int(env_gpu)
+                    except Exception:
+                        raise SystemExit(f"Invalid GPU_ID env var: {env_gpu}")
+                else:
+                    raise SystemExit("--no-gpu_auto provided but no --gpu given (and GPU_ID env not set)")
+        # Build the final device string (physical index), and attach to args
+        if getattr(args, 'use_multi_gpu', False):
+            primary = str(args.devices).split(',')[0]
+            args.device = f'cuda:{primary}'
+        else:
+            args.device = f'cuda:{args.gpu}'
+        print(f"CUDA available: True, selected device: {args.device}")
+    else:
+        args.device = 'cpu'
+        print("CUDA available: False or disabled, selected device: cpu")
 
     if args.use_gpu and args.use_multi_gpu:
         args.devices = args.devices.replace(' ', '')
         device_ids = args.devices.split(',')
         args.device_ids = [int(id_) for id_ in device_ids]
-        args.gpu = args.device_ids[0]
+        if args.gpu is None:
+            args.gpu = args.device_ids[0]
 
     print('Args in experiment:')
     print_args(args)

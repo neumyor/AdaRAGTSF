@@ -33,10 +33,20 @@ class PeriodicVectorizer(IVectorizer):
 
     def encode_one(self, item: np.ndarray) -> np.ndarray:
         """
-        item: (S, C) array with S==seq_len and C==channels
+        item: (S, C) array; if S!=seq_len, center-crop or pad zeros to seq_len.
         Returns (dim,) float32 vector.
         """
-        assert item.ndim == 2 and item.shape[0] == self.seq_len and item.shape[1] == self.channels
+        assert item.ndim == 2 and item.shape[1] == self.channels
+        S = item.shape[0]
+        if S != self.seq_len:
+            if S > self.seq_len:
+                start = (S - self.seq_len) // 2
+                item = item[start:start + self.seq_len]
+            else:
+                pad = self.seq_len - S
+                pre = pad // 2
+                post = pad - pre
+                item = np.pad(item, ((pre, post), (0, 0)), mode='constant', constant_values=0.0)
         mg = []
         # Multi-period decomposition (group-mean then repeat; subtract last-step offset)
         for g in self.periods:

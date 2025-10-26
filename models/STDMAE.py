@@ -43,7 +43,6 @@ class Model(nn.Module):
         super(Model, self).__init__()
 
         # Basic configuration
-        self.device = torch.device(f'cuda:{configs.gpu}') if torch.cuda.is_available() else torch.device('cpu')
         self.task_name = getattr(configs, 'task_name', 'long_term_forecast')
         self.seq_len = int(getattr(configs, 'seq_len', 96))
         self.pred_len = int(getattr(configs, 'pred_len', 24)) if self.task_name not in ['classification', 'anomaly_detection', 'imputation'] else int(getattr(configs, 'seq_len', 96))
@@ -52,11 +51,10 @@ class Model(nn.Module):
         # Long history length used for masked encoder context (defaults to seq_len)
         self.long_seq_len = int(getattr(configs, 'stdmae_long_seq_len', self.seq_len))
 
-        # Pretrained TMAE/SMAE checkpoint paths
+        # Pretrained TMAE/SMAE checkpoint paths; if missing, try to resolve from STD-MAE/mask_save
         self.tmae_ckpt: Optional[str] = getattr(configs, 'stdmae_tmae_ckpt', None)
         self.smae_ckpt: Optional[str] = getattr(configs, 'stdmae_smae_ckpt', None)
-        assert self.tmae_ckpt and os.path.exists(self.tmae_ckpt), f"TMAE checkpoint not found: {self.tmae_ckpt}"
-        assert self.smae_ckpt and os.path.exists(self.smae_ckpt), f"SMAE checkpoint not found: {self.smae_ckpt}"
+        self._resolve_mask_checkpoints(dataset_name=getattr(configs, 'dataset', getattr(configs, 'dataset_name', '')))
 
         # Mask encoder settings (mirroring STD-MAE defaults, overridable via configs)
         self.mask_args = dict(
@@ -104,6 +102,19 @@ class Model(nn.Module):
         ).to(torch.device('cpu'))
         self._runtime_device = torch.device('cpu')
 
+        # Optional fine-tuning controls
+        unfreeze_mask = bool(getattr(configs, 'stdmae_unfreeze_mask', False))
+        if unfreeze_mask:
+            for p in self.core.tmae.parameters():
+                p.requires_grad = True
+            for p in self.core.smae.parameters():
+                p.requires_grad = True
+
+        freeze_backend = bool(getattr(configs, 'stdmae_freeze_backend', False))
+        if freeze_backend:
+            for p in self.core.backend.parameters():
+                p.requires_grad = False
+
         # Training intent flag: GraphWaveNet backend remains trainable
         self.should_train = any(p.requires_grad for p in self.parameters())
 
@@ -111,6 +122,51 @@ class Model(nn.Module):
     def prepare_dataset(self, train_data, valid_data, test_data):
         # STD-MAE does not require retrieval/indexing; nothing to precompute.
         return
+
+    def _resolve_mask_checkpoints(self, dataset_name: str):
+        """
+        Resolve TMAE/SMAE checkpoint paths. If not explicitly provided via configs or
+        paths do not exist, search './STD-MAE/mask_save' for the first matching files.
+        Optionally filter by dataset name substring if available.
+        """
+        # If both provided and exist, nothing to do
+        if self.tmae_ckpt and os.path.exists(self.tmae_ckpt) and self.smae_ckpt and os.path.exists(self.smae_ckpt):
+            return
+
+        mask_dir = os.path.join(_stdmae_root, 'mask_save')
+        if not os.path.isdir(mask_dir):
+            raise FileNotFoundError(
+                f"STD-MAE mask directory not found: {mask_dir}. Set stdmae_tmae_ckpt/stdmae_smae_ckpt in configs."
+            )
+
+        def pick_first(prefix: str) -> Optional[str]:
+            try:
+                files = sorted([f for f in os.listdir(mask_dir) if f.startswith(prefix) and f.endswith('.pt')])
+                if dataset_name:
+                    # prefer files containing dataset name (case-insensitive)
+                    cand = [f for f in files if dataset_name.lower() in f.lower()]
+                    if len(cand) > 0:
+                        return os.path.join(mask_dir, cand[0])
+                return os.path.join(mask_dir, files[0]) if len(files) > 0 else None
+            except Exception:
+                return None
+
+        # Resolve missing or invalid paths
+        if not self.tmae_ckpt or not os.path.exists(self.tmae_ckpt):
+            guess_t = pick_first('TMAE_')
+            if guess_t is None:
+                raise FileNotFoundError(
+                    "Cannot find TMAE checkpoint. Provide configs.stdmae_tmae_ckpt or place a TMAE_*.pt in STD-MAE/mask_save."
+                )
+            self.tmae_ckpt = guess_t
+
+        if not self.smae_ckpt or not os.path.exists(self.smae_ckpt):
+            guess_s = pick_first('SMAE_')
+            if guess_s is None:
+                raise FileNotFoundError(
+                    "Cannot find SMAE checkpoint. Provide configs.stdmae_smae_ckpt or place a SMAE_*.pt in STD-MAE/mask_save."
+                )
+            self.smae_ckpt = guess_s
 
     @staticmethod
     def _to_core_inputs(x: torch.Tensor, long_seq_len: int):

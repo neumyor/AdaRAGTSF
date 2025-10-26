@@ -21,8 +21,8 @@ class PhaseFormerVectorizer(IVectorizer):
         self.phaseformer = phaseformer.eval()
         self.seq_len = seq_len
         self.channels = channels
-        # Prefer GPU for deep model inference
-        self.device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
+        # Keep on CPU by default; caller decides device
+        self.device = torch.device('cpu')
         self.phaseformer.to(self.device)
 
         # derive dim from model attributes

@@ -28,15 +28,18 @@ class Exp_Basic(object):
         return None
 
     def _acquire_device(self):
-        if self.args.use_gpu:
-            os.environ["CUDA_VISIBLE_DEVICES"] = str(
-                self.args.gpu) if not self.args.use_multi_gpu else self.args.devices
-            device = torch.device('cuda:{}'.format(self.args.gpu))
-            print('Use GPU: cuda:{}'.format(self.args.gpu))
-        else:
-            device = torch.device('cpu')
-            print('Use CPU')
-        return device
+        if self.args.use_gpu and torch.cuda.is_available():
+            # Device is fully resolved in run.py and provided via args.device
+            device_str = getattr(self.args, 'device', None)
+            if not device_str:
+                # Fallback for legacy callers
+                primary = self.args.devices.split(',')[0] if getattr(self.args, 'use_multi_gpu', False) else self.args.gpu
+                device_str = f'cuda:{primary}'
+            device = torch.device(device_str)
+            print(f'Use GPU: {device_str}')
+            return device
+        print('Use CPU')
+        return torch.device('cpu')
 
     def _get_data(self):
         pass

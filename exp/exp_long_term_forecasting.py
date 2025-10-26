@@ -103,15 +103,21 @@ class Exp_Long_Term_Forecast(Exp_Basic):
 
         if self.args.use_multi_gpu and self.args.use_gpu:
             model = nn.DataParallel(model, device_ids=self.args.device_ids)
-            
+
+        # Instantiate datasets/loaders ONCE and reuse for training/validation/testing
         train_data, train_loader = self._get_data(flag='train')
         vali_data, vali_loader = self._get_data(flag='val')
         test_data, test_loader = self._get_data(flag='test')
 
+        # Store for reuse to avoid subtle length drifts between multiple instantiations
+        self.train_data, self.train_loader = train_data, train_loader
+        self.vali_data, self.vali_loader = vali_data, vali_loader
+        self.test_data, self.test_loader = test_data, test_loader
+
         # Conditionally prepare retrieval datasets if the model supports it
         backend = model.module if isinstance(model, nn.DataParallel) else model
         if hasattr(backend, 'prepare_dataset') and callable(getattr(backend, 'prepare_dataset')):
-            backend.prepare_dataset(train_data, vali_data, test_data)
+            backend.prepare_dataset(self.train_data, self.vali_data, self.test_data)
 
         return model
 
@@ -166,9 +172,21 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         return total_loss
 
     def train(self, setting):
-        train_data, train_loader = self._get_data(flag='train')
-        vali_data, vali_loader = self._get_data(flag='val')
-        test_data, test_loader = self._get_data(flag='test')
+        # Reuse datasets/loaders created in _build_model to ensure index alignment with cached retrievals
+        train_data = getattr(self, 'train_data', None)
+        train_loader = getattr(self, 'train_loader', None)
+        vali_data = getattr(self, 'vali_data', None)
+        vali_loader = getattr(self, 'vali_loader', None)
+        test_data = getattr(self, 'test_data', None)
+        test_loader = getattr(self, 'test_loader', None)
+
+        # Fallback (should not happen in normal flow) – keep old behavior if not present
+        if train_data is None or train_loader is None:
+            train_data, train_loader = self._get_data(flag='train')
+        if vali_data is None or vali_loader is None:
+            vali_data, vali_loader = self._get_data(flag='val')
+        if test_data is None or test_loader is None:
+            test_data, test_loader = self._get_data(flag='test')
 
         # Determine experiment directory (log_root/log_dir + setting) and checkpoints path
         exp_dir = self.args.log_dir if getattr(self.args, 'log_dir', '') else os.path.join(self.args.log_root, setting)
@@ -222,6 +240,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 dec_inp = torch.cat([batch_y[:, :self.args.label_len, :], dec_inp], dim=1).float().to(self.device)
 
                 # encoder - decoder
+                aux_loss = 0.0  # default for models without auxiliary losses
                 if self.args.model in RETRIEVAL_MODELS:
                     # Prefer passing y_true if the model supports it
                     try:
@@ -293,7 +312,11 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         return best_model
 
     def test(self, setting, test=0):
-        test_data, test_loader = self._get_data(flag='test')
+        # Prefer using the cached test dataset/loader from _build_model; fallback if absent
+        test_data = getattr(self, 'test_data', None)
+        test_loader = getattr(self, 'test_loader', None)
+        if test_data is None or test_loader is None:
+            test_data, test_loader = self._get_data(flag='test')
         # Always determine EXP_DIR and setup logger for test
         exp_dir = self.args.log_dir if getattr(self.args, 'log_dir', '') else os.path.join(self.args.log_root, setting)
         if not os.path.exists(exp_dir):

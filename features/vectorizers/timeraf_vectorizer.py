@@ -21,7 +21,8 @@ class TimeRAFVectorizer(IVectorizer):
         self.phaseformer = phaseformer.eval()
         self.seq_len = seq_len
         self.channels = channels
-        self.device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
+        # Defer device placement to caller; keep PhaseFormer on CPU and move per-call as needed
+        self.device = torch.device('cpu')
         self.phaseformer.to(self.device)
 
         self.period_len = self.phaseformer.period_len
@@ -36,6 +37,7 @@ class TimeRAFVectorizer(IVectorizer):
     def _latent_Z(self, item_np: np.ndarray) -> torch.Tensor:
         # item_np: (S, C)
         pf = self.phaseformer
+        # Always construct on CPU to avoid implicit GPU pinning; caller controls device for heavy compute
         x = torch.tensor(item_np, dtype=torch.float32, device=self.device).unsqueeze(0)  # (1,S,C)
         if pf.use_revin:
             x_in, _ = pf.revin.normalize(x)

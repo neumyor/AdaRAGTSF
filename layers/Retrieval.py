@@ -217,7 +217,9 @@ class RetrievalTool():
         index = index.to(x.device)
         
         bsz, seq_len, channels = x.shape
-        assert(seq_len == self.seq_len, channels == self.channels)
+        # 修复：原断言使用了逗号导致恒为真，这里改为短路与，确保形状匹配
+        assert (seq_len == self.seq_len) and (channels == self.channels), \
+            f"Input shape mismatch: got S={seq_len},C={channels}; expected S={self.seq_len},C={self.channels}"
         
         # 对输入序列进行多周期分解
         x_mg, mg_offset = self.decompose_mg(x)  # 形状: (G, B, S, C)

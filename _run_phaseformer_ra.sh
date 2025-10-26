@@ -28,7 +28,7 @@ for DATA in "${DATASETS[@]}"; do
   esac
 
   COMMON_ARGS="--data ${DATA_ARG} --root_path ${ROOT} --data_path ${FILE} \
-    --seq_len 720 --pred_len 96 --enc_in ${ENC} --c_out ${COUT} \
+    --seq_len 720 --pred_len 96 --enc_in ${ENC} --dec_in ${ENC} --c_out ${COUT} \
     --itr 1 --train_epochs 10 --batch_size 32 --learning_rate 0.001 \
     --latent_dim 4 --phase_layers 3 --phase_encoder_hidden 16 --predictor_hidden 32 \
     --phase_num_routers 8 --phase_attn_heads 4"
@@ -38,10 +38,15 @@ for DATA in "${DATASETS[@]}"; do
 
   echo "================ Dataset: ${DATA} ================"
   # 4) PhaseFormer (baseline, no retrieval)
-  # python run.py \
-  #   --model PhaseFormer \
-  #   ${COMMON_ARGS} \
-  #   --log_dir "${EXP_BASE}"
+  # Force a specific physical GPU (default to 3 if not provided)
+  GPU_ID=${GPU_ID:-3}
+  GPU_ARG="--gpu ${GPU_ID} --no-gpu_auto --strict_physical_device"
+  echo "[INFO] Using physical GPU: ${GPU_ID}"
+  python run.py \
+    --model PhaseFormer \
+    ${COMMON_ARGS} \
+    ${GPU_ARG} \
+    --log_dir "${EXP_BASE}"
 
   # 5) PhaseFormer + Retrieval (PhaseFormerRA, frozen => skip training, test only)
   CKPT_PATH="${EXP_BASE}/checkpoints/checkpoint.pth"
@@ -51,7 +56,8 @@ for DATA in "${DATASETS[@]}"; do
   python run.py \
     --model PhaseFormerRA \
     ${COMMON_ARGS} \
-    --topm 20 \
+    --topk 20 \
+    ${GPU_ARG} \
     --phaseformer_ckpt "${CKPT_PATH}" \
     --freeze_phaseformer 1 \
     --log_dir "${EXP_RA_FROZEN}"
@@ -62,7 +68,8 @@ for DATA in "${DATASETS[@]}"; do
   python run.py \
     --model PhaseFormerRA \
     ${COMMON_ARGS} \
-    --topm 20 \
+    --topk 20 \
+    ${GPU_ARG} \
     --phaseformer_ckpt "${CKPT_PATH}" \
     --freeze_phaseformer 0 \
     --log_dir "${EXP_RA_TRAIN}"

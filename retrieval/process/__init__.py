@@ -1,5 +1,5 @@
-from .torch_memory import TorchMemoryRetrieval  # noqa: F401
-from .mse_memory import MSEMemoryRetrieval  # noqa: F401
-from .cosine_memory import CosineMemoryRetrieval  # noqa: F401
+from .memory import MemoryRetrieval  # noqa: F401
+from .wrappers import MaskedRetrieval  # noqa: F401
+from .faiss_retrieval import FaissRetrieval  # noqa: F401
 
 

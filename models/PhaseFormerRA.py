@@ -15,13 +15,13 @@ import numpy as np
 
 from models import PhaseFormer as PhaseFormerMod
 from features.vectorizers import PhaseFormerVectorizer
-from retrieval.process import MSEMemoryRetrieval
+from retrieval.process import FaissRetrieval, MaskedRetrieval
+from retrieval.masking import SlidingWindowMaskPolicy
 
 
 class Model(nn.Module):
     def __init__(self, configs, individual: bool = False):
         super(Model, self).__init__()
-        self.device = torch.device(f'cuda:{configs.gpu}') if torch.cuda.is_available() else torch.device('cpu')
 
         self.task_name = getattr(configs, 'task_name', 'long_term_forecast')
         self.seq_len = configs.seq_len
@@ -42,11 +42,20 @@ class Model(nn.Module):
             for p in self.phaseformer.parameters():
                 p.requires_grad = False
         self.phaseformer.eval()
-        self._pf_runtime_device = torch.device('cuda:0')
+        self._pf_runtime_device = torch.device('cpu')
 
-        # Vectorizer + retriever
+        # Vectorizer + retriever（默认使用大规模后端：FAISS IVF-Flat + On-Disk 倒排）
         self.vectorizer = PhaseFormerVectorizer(self.phaseformer, seq_len=self.seq_len, channels=self.channels)
-        self.retriever = MSEMemoryRetrieval(use_faiss=True)
+        self.retriever = MaskedRetrieval(
+            base=FaissRetrieval(params={
+                'index': 'ivf_flat',
+                'nlist': int(getattr(configs, 'faiss_nlist', 4096)),
+                'nprobe': int(getattr(configs, 'faiss_nprobe', 16)),
+                'ondisk': True,
+                'ondisk_path': './cache/faiss_invlists_pfra.dat',
+            }),
+            policy=SlidingWindowMaskPolicy(),
+        )
 
         # Cache top-k latent means per split: (N,C,L,D)
         self.retrieval_latent_mean = {}
@@ -101,7 +110,8 @@ class Model(nn.Module):
                 _, seq_x, _, _, _ = ds[i]
                 z_q = self.vectorizer.latent_one(np.asarray(seq_x, dtype=np.float32))  # (C,L,D)
                 q_vec = z_q.reshape(-1).numpy().astype(np.float32)
-                cands = self.retriever.retrieve(q_vec, top_k=self.topm)
+                # 预计算阶段不启用遮蔽（便于稳定 cache）；训练时 forward 可再次遮蔽
+                cands = self.retriever.retrieve(q_vec, top_k=self.topm, filters=None)
                 if len(cands) == 0:
                     out.append(torch.zeros_like(z_q))
                     continue

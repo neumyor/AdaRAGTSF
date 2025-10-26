@@ -16,7 +16,8 @@ import torch
 import torch.nn as nn
 import numpy as np
 from features.vectorizers import RawVectorizer
-from retrieval.process import MSEMemoryRetrieval
+from retrieval.process import MemoryRetrieval, MaskedRetrieval
+from retrieval.masking import SlidingWindowMaskPolicy
 
 
 class _ResidualMLP(nn.Module):
@@ -46,7 +47,6 @@ class _ResidualMLP(nn.Module):
 class Model(nn.Module):
     def __init__(self, configs, individual: bool = False):
         super(Model, self).__init__()
-        self.device = torch.device(f'cuda:{configs.gpu}') if torch.cuda.is_available() else torch.device('cpu')
 
         self.task_name = configs.task_name
         self.seq_len = configs.seq_len
@@ -71,9 +71,13 @@ class Model(nn.Module):
         self.encoder_mlp = _ResidualMLP(self.encoder_in_dim, self.hidden_dim, self.latent_dim)
         self.decoder_mlp = _ResidualMLP(self.latent_dim, self.hidden_dim, self.decoder_out_dim)
 
-        # 组件：向量化与检索
+        # 组件：向量化与检索（统一为 MemoryRetrieval：metric='l2' 等价负 MSE 排序）
         self.vectorizer = RawVectorizer(seq_len=self.seq_len, channels=self.channels)
-        self.retriever = MSEMemoryRetrieval()
+        # 统一遮蔽：默认在训练阶段采用滑动窗口自遮蔽
+        self.retriever = MaskedRetrieval(
+            base=MemoryRetrieval(metric='l2', engine='numpy'),
+            policy=SlidingWindowMaskPolicy(),
+        )
 
         # 缓存每个 split 的 Top-K 目标序列 (N, K, P, C)
         self.retrieval_topk_targets = {}
@@ -102,30 +106,40 @@ class Model(nn.Module):
         index_vecs = self.vectorizer.encode(train_x_np)  # (N, D)
         self.retriever.build_index(index_vecs, meta=None)
 
-        def mse_topk_targets(query_x_np: np.ndarray, topk: int):
+        def mse_topk_targets(query_x_np: np.ndarray, topk: int, split: str, i: int):
             # 使用框架检索接口，返回 Top-K 目标序列 (K,P,C)
             q = self.vectorizer.encode_one(query_x_np)
-            cands = self.retriever.retrieve(q, top_k=topk)
+            filters = None
+            if split == 'train':
+                filters = {
+                    'context': {
+                        'current_index': int(i),
+                        'n_train': int(len(train_data)),
+                        'seq_len': int(self.seq_len),
+                        'pred_len': int(self.pred_len),
+                    }
+                }
+            cands = self.retriever.retrieve(q, top_k=topk, filters=filters)
             if len(cands) == 0:
                 return torch.zeros((0, self.pred_len, self.channels), dtype=torch.float32)
             idxs = [d["idx"] for d in cands]
             return train_y[idxs]  # (K,P,C)
 
-        def precompute_topk(ds):
+        def precompute_topk(ds, split: str):
             out = []
             for i in range(len(ds)):
                 _, seq_x, _, _, _ = ds[i]
                 qx_np = np.asarray(seq_x, dtype=np.float32)
-                topk_targets = mse_topk_targets(qx_np, self.topm)  # (K,P,C)
+                topk_targets = mse_topk_targets(qx_np, self.topm, split, i)  # (K,P,C)
                 out.append(topk_targets)
             return torch.stack(out, dim=0)  # (N,K,P,C)
 
         print('Baseline: 预计算训练集 Top-K 目标...')
-        train_topk = precompute_topk(train_data)
+        train_topk = precompute_topk(train_data, 'train')
         print('Baseline: 预计算验证集 Top-K 目标...')
-        valid_topk = precompute_topk(valid_data)
+        valid_topk = precompute_topk(valid_data, 'valid')
         print('Baseline: 预计算测试集 Top-K 目标...')
-        test_topk = precompute_topk(test_data)
+        test_topk = precompute_topk(test_data, 'test')
 
         self._cached_train_x = torch.tensor(np.stack(train_x_np, axis=0))  # (N,S,C)
         # 缓存每个样本的 Top-K 目标序列
@@ -146,6 +160,8 @@ class Model(nn.Module):
         # x: (B,S,C) index: (B,)
         target_device = x.device
         index = index.to(target_device)
+        # 使用 CPU 索引访问 CPU 侧缓存，随后将切片结果搬到目标设备
+        index_cpu = index if index.device.type == 'cpu' else index.cpu()
 
         # 取输入序列的最后 P 步，与目标长度对齐
         x_tail = x[:, -self.pred_len:, :]  # (B,P,C)
@@ -153,7 +169,7 @@ class Model(nn.Module):
         enc_x = self._encode_flat(x_tail_flat)  # (B,D)
 
         # 取该 batch 的 Top-K 目标序列并编码
-        topk_targets = self.retrieval_topk_targets[mode][index].to(target_device)  # (B,K,P,C)
+        topk_targets = self.retrieval_topk_targets[mode][index_cpu].to(target_device)  # (B,K,P,C)
         B, K, P, C = topk_targets.shape
         topk_flat = topk_targets.view(B * K, P * C)
         enc_topk = self._encode_flat(topk_flat).view(B, K, -1)  # (B,K,D)

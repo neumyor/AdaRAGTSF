@@ -12,7 +12,8 @@ import torch.nn as nn
 import numpy as np
 
 from features.vectorizers import NormalizedRawVectorizer
-from retrieval.process import MSEMemoryRetrieval
+from retrieval.process import MemoryRetrieval, MaskedRetrieval
+from retrieval.masking import SlidingWindowMaskPolicy
 
 
 class _ResidualMLP(nn.Module):
@@ -42,7 +43,6 @@ class _ResidualMLP(nn.Module):
 class Model(nn.Module):
     def __init__(self, configs, individual: bool = False):
         super(Model, self).__init__()
-        self.device = torch.device(f'cuda:{configs.gpu}') if torch.cuda.is_available() else torch.device('cpu')
 
         self.task_name = configs.task_name
         self.seq_len = configs.seq_len
@@ -70,7 +70,10 @@ class Model(nn.Module):
             per_channel=self.norm_per_channel,
             eps=self.norm_eps,
         )
-        self.retriever = MSEMemoryRetrieval()
+        self.retriever = MaskedRetrieval(
+            base=MemoryRetrieval(metric='l2', engine='numpy'),
+            policy=SlidingWindowMaskPolicy(),
+        )
 
         # cached topk targets per split (N,K,P,C)
         self.retrieval_topk_targets = {}
@@ -92,28 +95,38 @@ class Model(nn.Module):
         index_vecs = self.vectorizer.encode(train_x_np)  # (N,D)
         self.retriever.build_index(index_vecs, meta=None)
 
-        def topk_targets(query_x_np: np.ndarray, topk: int):
+        def topk_targets(query_x_np: np.ndarray, topk: int, split: str, i: int):
             q = self.vectorizer.encode_one(query_x_np)
-            cands = self.retriever.retrieve(q, top_k=topk)
+            filters = None
+            if split == 'train':
+                filters = {
+                    'context': {
+                        'current_index': int(i),
+                        'n_train': int(len(train_data)),
+                        'seq_len': int(self.seq_len),
+                        'pred_len': int(self.pred_len),
+                    }
+                }
+            cands = self.retriever.retrieve(q, top_k=topk, filters=filters)
             if len(cands) == 0:
                 return torch.zeros((0, self.pred_len, self.channels), dtype=torch.float32)
             idxs = [d["idx"] for d in cands]
             return train_y[idxs]  # (K,P,C) original targets
 
-        def precompute_topk(ds):
+        def precompute_topk(ds, split: str):
             out = []
             for i in range(len(ds)):
                 _, seq_x, _, _, _ = ds[i]
                 qx_np = np.asarray(seq_x, dtype=np.float32)
-                out.append(topk_targets(qx_np, self.topm))
+                out.append(topk_targets(qx_np, self.topm, split, i))
             return torch.stack(out, dim=0)  # (N,K,P,C)
 
         print('BaselineNR: 预计算训练集 Top-K 目标...')
-        train_topk = precompute_topk(train_data)
+        train_topk = precompute_topk(train_data, 'train')
         print('BaselineNR: 预计算验证集 Top-K 目标...')
-        valid_topk = precompute_topk(valid_data)
+        valid_topk = precompute_topk(valid_data, 'valid')
         print('BaselineNR: 预计算测试集 Top-K 目标...')
-        test_topk = precompute_topk(test_data)
+        test_topk = precompute_topk(test_data, 'test')
 
         self.retrieval_topk_targets['train'] = train_topk
         self.retrieval_topk_targets['valid'] = valid_topk

@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 
 from features.vectorizers.periodic_vectorizer import PeriodicVectorizer
-from retrieval.process.torch_memory import TorchMemoryRetrieval
+from retrieval.process import MemoryRetrieval
 from core.pipeline import RetrievalPipeline
 
 
@@ -16,7 +16,8 @@ def main() -> None:
     windows = [data[i : i + S] for i in range(T - S - 24)]
 
     vec = PeriodicVectorizer(seq_len=S, channels=C, periods=(16, 8, 4))
-    rt = TorchMemoryRetrieval(temperature=0.1)
+    # Use unified MemoryRetrieval; set engine='torch' to demo GPU usage if available
+    rt = MemoryRetrieval(metric='cosine', engine='torch')
     pipe = RetrievalPipeline(vec, rt)
     pipe.build(windows)
 

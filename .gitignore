@@ -6,6 +6,7 @@ STD-MAE/
 test_results/
 logs/
 result_*.txt
+cache/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
