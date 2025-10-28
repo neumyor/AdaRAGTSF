@@ -234,7 +234,7 @@ class Model(nn.Module):
             raise ValueError("No training data provided")
         parts: List[np.ndarray] = []
         bs = max(1, int(self.encode_batch_size))
-        for s in range(0, Ntr, bs):
+        for s in tqdm(range(0, Ntr, bs), desc="TimeRAF: 编码训练集"):
             e = min(Ntr, s + bs)
             xs = []
             for i in range(s, e):

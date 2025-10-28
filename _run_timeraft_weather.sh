@@ -7,7 +7,7 @@ set -euo pipefail
 # - GPU selection mirrors existing scripts: use GPU_ID env if provided; otherwise default to 0.
 
 # 1) Move to repo root
-cd /home/wangjing/RAFLib
+cd /home/niuyiming/RAFT
 
 # 2) Common configuration
 GPU_ID=${GPU_ID:-0}

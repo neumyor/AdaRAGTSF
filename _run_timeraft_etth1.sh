@@ -7,7 +7,7 @@ set -euo pipefail
 # - GPU selection mirrors existing scripts: use GPU_ID env if provided; otherwise default to 0.
 
 # 1) Move to repo root
-cd /home/wangjing/RAFLib
+cd /home/niuyiming/RAFT
 
 # 2) Common configuration
 GPU_ID=${GPU_ID:-0}
@@ -23,7 +23,7 @@ ENC=7
 COUT=7
 
 # Windows and training hyperparameters
-SEQ_LEN=720
+SEQ_LEN=96
 PRED_LEN=96
 EPOCHS=10
 BATCH=32
@@ -63,11 +63,11 @@ echo "[INFO] Using physical GPU: ${GPU_ID}"
 # 3) Train PhaseFormer (baseline; checkpoint will be consumed by TimeRAF)
 EXP_PF_BASE="${LOG_ROOT}/pf_pretrain_phaseformer_etth1_sl${SEQ_LEN}_pl${PRED_LEN}"
 echo "================ Training PhaseFormer on ETTh1 ================"
-# python run.py \
-#   --model PhaseFormer \
-#   "${COMMON_ARGS[@]}" \
-#   "${GPU_ARGS[@]}" \
-#   --log_dir "${EXP_PF_BASE}"
+python run.py \
+  --model PhaseFormer \
+  "${COMMON_ARGS[@]}" \
+  "${GPU_ARGS[@]}" \
+  --log_dir "${EXP_PF_BASE}"
 
 # Checkpoint path to reuse for TimeRAF
 CKPT_PATH="${EXP_PF_BASE}/checkpoints/checkpoint.pth"
