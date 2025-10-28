@@ -14,6 +14,7 @@ RAFT (Retrieval-Augmented Forecasting of Time-series) 模型实现
 论文链接：https://arxiv.org/abs/2505.04163
 """
 
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -22,8 +23,9 @@ from typing import List
 
 from layers.Retrieval import RetrievalTool
 from features.vectorizers import PeriodicVectorizer
-from retrieval.process import MemoryRetrieval, MaskedRetrieval
+from retrieval.process import MemoryRetrieval, MaskedRetrieval, FaissRetrieval
 from retrieval.masking import SlidingWindowMaskPolicy
+from tqdm import tqdm
 
 class Model(nn.Module):
     """
@@ -104,6 +106,25 @@ class Model(nn.Module):
         # 最终融合层：将线性预测和检索预测结果融合
         self.linear_pred = nn.Linear(2 * self.pred_len, self.pred_len)
 
+        # Retrieval backend preferences (default to in-memory cosine)
+        # retrieval_backend: 'memory' (default) or 'faiss'
+        self.retrieval_backend = str(getattr(configs, 'retrieval_backend', 'memory')).lower()
+        # FAISS params (only used when retrieval_backend == 'faiss')
+        self.faiss_index = str(getattr(configs, 'faiss_index', 'ivf_flat'))
+        self.faiss_nlist = int(getattr(configs, 'faiss_nlist', 4096))
+        self.faiss_nprobe = int(getattr(configs, 'faiss_nprobe', 16))
+        self.faiss_pq_m = int(getattr(configs, 'faiss_pq_m', 64))
+        self.faiss_pq_bits = int(getattr(configs, 'faiss_pq_bits', 8))
+        # Metric for FAISS: 'l2' (distance) or 'ip' (inner product). For cosine, prefer 'ip' with L2-normalized vectors.
+        self.faiss_metric = str(getattr(configs, 'faiss_metric', 'l2')).lower()
+
+        # Cache directory for precomputed retrieval predictions
+        self._cache_dir = os.path.join('./cache', 'raft')
+        try:
+            os.makedirs(self._cache_dir, exist_ok=True)
+        except Exception:
+            pass
+
 #         if self.task_name == 'classification':
 #             self.projection = nn.Linear(
 #                 configs.enc_in * configs.seq_len, configs.num_class)
@@ -125,6 +146,28 @@ class Model(nn.Module):
         """
         self.retrieval_dict = {}
 
+        # Build a cache signature and file paths (independent of backend outputs' shapes)
+        sig = (
+            f"tr{len(train_data)}_va{len(valid_data)}_te{len(test_data)}_"
+            f"sl{self.seq_len}_pl{self.pred_len}_c{self.channels}_"
+            f"nper{self.n_period}_topk{self.topm}_backend{getattr(self, 'retrieval_backend', 'memory')}"
+        )
+        f_train = os.path.join(self._cache_dir, f"{sig}_train.pt")
+        f_valid = os.path.join(self._cache_dir, f"{sig}_valid.pt")
+        f_test  = os.path.join(self._cache_dir, f"{sig}_test.pt")
+
+        # Try loading cached tensors (CPU) to skip expensive precomputation
+        if os.path.exists(f_train) and os.path.exists(f_valid) and os.path.exists(f_test):
+            try:
+                self.retrieval_dict['train'] = torch.load(f_train, map_location='cpu')
+                self.retrieval_dict['valid'] = torch.load(f_valid, map_location='cpu')
+                self.retrieval_dict['test'] = torch.load(f_test,  map_location='cpu')
+                print('RAFT: 从缓存加载检索结果完成')
+                return
+            except Exception:
+                # Fallback to recompute if cache is invalid
+                pass
+
         if self.use_legacy_retrieval:
             # 旧实现：预计算检索结果（含多周期维度）
             self.rt.prepare_dataset(train_data)
@@ -135,16 +178,23 @@ class Model(nn.Module):
             print('正在计算测试集检索结果...')
             test_rt = self.rt.retrieve_all(test_data, train=False)
             del self.rt
-            self.retrieval_dict['train'] = train_rt.detach()
-            self.retrieval_dict['valid'] = valid_rt.detach()
-            self.retrieval_dict['test'] = test_rt.detach()
+            self.retrieval_dict['train'] = train_rt.detach().cpu()
+            self.retrieval_dict['valid'] = valid_rt.detach().cpu()
+            self.retrieval_dict['test'] = test_rt.detach().cpu()
+            # Save cache
+            try:
+                torch.save(self.retrieval_dict['train'], f_train)
+                torch.save(self.retrieval_dict['valid'], f_valid)
+                torch.save(self.retrieval_dict['test'],  f_test)
+            except Exception:
+                pass
             return
 
         # 新实现：基于接口的索引构建与检索（多周期；窗口→向量→top-k→分周期目标加权）
         # 1) 收集训练窗与目标窗
         train_x = []
         train_y = []
-        for i in range(len(train_data)):
+        for i in tqdm(range(len(train_data)), desc='RAFT: 收集训练窗口'):
             _, seq_x, seq_y, _, _ = train_data[i]
             train_x.append(seq_x)
             train_y.append(seq_y[-self.pred_len:])
@@ -184,7 +234,7 @@ class Model(nn.Module):
             return out
 
         # 生成训练集的分周期向量（中心化；归一化在检索器内部处理）
-        for x in train_x:
+        for x in tqdm(train_x, desc='RAFT: 编码训练向量(多周期)'):
             vec_all = self.vectorizer.encode_one(x)  # (G*S*C,)
             assert vec_all.shape[0] == G_total * S * C
             for out_i, g_idx in enumerate(range(G_total)):
@@ -195,20 +245,37 @@ class Model(nn.Module):
                 per_period_vecs[out_i].append(v)
 
         # 为每个有效周期构建一次性索引（cosine），并保留检索器实例用于后续检索
-        from retrieval.process import MemoryRetrieval, MaskedRetrieval
         from retrieval.masking import SlidingWindowMaskPolicy
         self._per_period_retrievers: List[MaskedRetrieval] = []
         for out_i in range(Gf):
             index_mat = np.stack(per_period_vecs[out_i], axis=0)  # (N, S*C)
-            base = MemoryRetrieval(metric='cosine', engine='numpy')
-            rt = MaskedRetrieval(base=base, policy=SlidingWindowMaskPolicy())
-            rt.build_index(index_mat, meta=None)
+            # Build backend per period
+            if self.retrieval_backend == 'faiss':
+                params = {
+                    'index': self.faiss_index,
+                    'nlist': self.faiss_nlist,
+                    'nprobe': self.faiss_nprobe,
+                    'pq_m': self.faiss_pq_m,
+                    'pq_bits': self.faiss_pq_bits,
+                }
+                base = FaissRetrieval(params=params)
+                # Select metric; for cosine use 'ip' with L2-normalized vectors
+                base.metric = 'ip' if self.faiss_metric == 'ip' else 'l2'
+                if base.metric == 'ip':
+                    norms = np.linalg.norm(index_mat, axis=1, keepdims=True) + 1e-12
+                    index_mat = index_mat / norms
+                rt = MaskedRetrieval(base=base, policy=SlidingWindowMaskPolicy())
+                rt.build_index(index_mat.astype(np.float32), meta=None)
+            else:
+                base = MemoryRetrieval(metric='cosine', engine='numpy')
+                rt = MaskedRetrieval(base=base, policy=SlidingWindowMaskPolicy())
+                rt.build_index(index_mat.astype(np.float32), meta=None)
             self._per_period_retrievers.append(rt)
 
         # 基于训练集目标一次性构建“训练域”的分周期目标张量，供所有 split 复用
         self._n_train = len(train_data)
         targets_mg_train = np.zeros((G_total, self._n_train, self.pred_len, self.channels), dtype=np.float32)
-        for i in range(self._n_train):
+        for i in tqdm(range(self._n_train), desc='RAFT: 生成训练目标(分周期)'):
             mg_list = decompose_targets_per_period(train_y[i], self.period_num)
             for out_i, mg in enumerate(mg_list):
                 targets_mg_train[out_i, i] = mg
@@ -218,7 +285,8 @@ class Model(nn.Module):
         def precompute_pred_per_period(ds, split: str):
             N = len(ds)
             out = torch.zeros((G_total, N, self.pred_len, self.channels), dtype=torch.float32)
-            for i in range(N):
+            it = tqdm(range(N), desc=f'RAFT: 预计算{split}检索(分周期)')
+            for i in it:
                 _, seq_x, _, _, _ = ds[i]
                 vec_all = self.vectorizer.encode_one(torch.as_tensor(seq_x).cpu().numpy())  # (G*S*C,)
                 for out_i, g_idx in enumerate(range(G_total)):
@@ -236,13 +304,20 @@ class Model(nn.Module):
                                 'pred_len': int(self.pred_len),
                             }
                         }
-                    cands = self._per_period_retrievers[out_i].retrieve(q, top_k=self.topm, filters=filters)
+                    # Normalize query if FAISS with IP metric is used
+                    if hasattr(self, '_per_period_retrievers') and self.retrieval_backend == 'faiss' and self.faiss_metric == 'ip':
+                        q_norm = float(np.linalg.norm(q)) + 1e-12
+                        q_use = (q / q_norm).astype(np.float32)
+                    else:
+                        q_use = q.astype(np.float32)
+                    cands = self._per_period_retrievers[out_i].retrieve(q_use, top_k=self.topm, filters=filters)
                     if len(cands) == 0:
                         continue
                     # 统一使用 raw+kind 生成 softmax 权重
                     tau = self.candidate_weight_tau
                     idxs = [d['idx'] for d in cands]
-                    raw = torch.as_tensor([float(d.get('raw', d.get('score', 0.0))) for d in cands], dtype=torch.float32)
+                    # raw now holds candidate vectors; use numeric score for weighting
+                    raw = torch.as_tensor([float(d.get('score', 0.0)) for d in cands], dtype=torch.float32)
                     kind = cands[0].get('kind', 'similarity')
                     logits = -raw / tau if kind == 'distance' else raw / tau
                     weights = torch.softmax(logits, dim=0)
@@ -260,9 +335,16 @@ class Model(nn.Module):
         test_per = precompute_pred_per_period(test_data, 'test')
 
         # 供编码器 per-period 融合使用（形状对齐，包含全部周期，已通过整除性检查）：(G,N,P,C)
-        self.retrieval_dict['train'] = train_per
-        self.retrieval_dict['valid'] = valid_per
-        self.retrieval_dict['test'] = test_per
+        self.retrieval_dict['train'] = train_per.cpu()
+        self.retrieval_dict['valid'] = valid_per.cpu()
+        self.retrieval_dict['test'] = test_per.cpu()
+        # Save cache
+        try:
+            torch.save(self.retrieval_dict['train'], f_train)
+            torch.save(self.retrieval_dict['valid'], f_valid)
+            torch.save(self.retrieval_dict['test'],  f_test)
+        except Exception:
+            pass
 
     def encoder(self, x, index, mode):
         """

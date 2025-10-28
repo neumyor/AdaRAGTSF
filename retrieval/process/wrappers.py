@@ -41,12 +41,6 @@ class MaskedRetrieval(IRetrievalProcess):
     def build_index(self, vectors: np.ndarray, meta: Optional[List[Dict]] = None) -> None:
         self.base.build_index(vectors, meta)
 
-    def rerank(self, query, cands: List[Dict]) -> List[Dict]:
-        return self.base.rerank(query, cands)
-
-    def fuse(self, lists: List[List[Dict]]) -> List[Dict]:
-        return self.base.fuse(lists)
-
     # ---- Masked retrieve ----
     def retrieve(self, query_vec: np.ndarray, top_k: int = 20, filters: Optional[Dict] = None) -> List[Dict]:
         filters = filters or {}
@@ -109,4 +103,30 @@ class MaskedRetrieval(IRetrievalProcess):
             result = result[:k_target]
         return result
 
+
+    # ---- Batched masked retrieve ----
+    def retrieve_batch(
+        self,
+        query_matrix: np.ndarray,
+        top_k: int = 20,
+        filters_list: Optional[List[Optional[Dict]]] = None,
+    ) -> List[List[Dict]]:
+        if query_matrix.ndim != 2:
+            raise ValueError('query_matrix must be 2D (B, D)')
+        B = int(query_matrix.shape[0])
+
+        # Normalize filters list
+        if filters_list is None:
+            per_query: List[Optional[Dict]] = [None] * B
+        elif len(filters_list) == B:
+            per_query = list(filters_list)
+        elif len(filters_list) == 1:
+            per_query = [filters_list[0]] * B
+        else:
+            raise ValueError('filters_list must be None, length 1, or match batch size')
+
+        out: List[List[Dict]] = []
+        for i in range(B):
+            out.append(self.retrieve(query_matrix[i], top_k=top_k, filters=per_query[i]))
+        return out
 

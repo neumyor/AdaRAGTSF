@@ -19,6 +19,7 @@ RAFT模型训练和测试的主入口脚本
 """
 
 import argparse
+from argparse import BooleanOptionalAction
 import os
 import torch
 from exp.exp_long_term_forecasting import Exp_Long_Term_Forecast
@@ -38,7 +39,9 @@ if __name__ == '__main__':
     # 创建命令行参数解析器
     parser = argparse.ArgumentParser(description='RAFT: Retrieval-Augmented Forecasting of Time-series')
 
-    # basic config
+    # ============================
+    # Basic experiment config
+    # ============================
     parser.add_argument('--task_name', type=str, default='long_term_forecast',
                         help='task name, we currently support only long_term_forecast, options:[long_term_forecast]')
     parser.add_argument('--is_training', type=int, default=1, help='status')
@@ -46,7 +49,9 @@ if __name__ == '__main__':
     parser.add_argument('--model', type=str, default='RAFT',
                         help='model name, options: [RAFT, Baseline, BaselineNR, PhaseFormer, PhaseFormerRA, TimeRAF]')
 
-    # data loader
+    # ============================
+    # Data paths and dataset config
+    # ============================
     parser.add_argument('--data', type=str, required=True, default='ETTh1', help='dataset type')
     parser.add_argument('--root_path', type=str, default='./data/ETT/', help='root path of the data file')
     parser.add_argument('--data_path', type=str, default='ETTh1.csv', help='data file')
@@ -58,20 +63,26 @@ if __name__ == '__main__':
     parser.add_argument('--log_root', type=str, default='./logs', help='root directory for experiment logs and checkpoints')
     parser.add_argument('--log_dir', type=str, default='', help='explicit experiment directory under which log.txt and checkpoints/ reside')
 
-    # forecasting task
+    # ============================
+    # Forecasting window config
+    # ============================
     parser.add_argument('--seq_len', type=int, default=96, help='input sequence length')
     parser.add_argument('--label_len', type=int, default=48, help='start token length')
     parser.add_argument('--pred_len', type=int, default=96, help='prediction sequence length')
     parser.add_argument('--seasonal_patterns', type=str, default='Monthly', help='subset for M4')
     parser.add_argument('--inverse', action='store_true', help='inverse output data', default=False)
 
-    # inputation task
+    # ============================
+    # Task-specific (imputation / anomaly)
+    # ============================
     parser.add_argument('--mask_rate', type=float, default=0.25, help='mask ratio')
 
     # anomaly detection task
     parser.add_argument('--anomaly_ratio', type=float, default=0.25, help='prior anomaly ratio (%)')
 
-    # model define
+    # ============================
+    # Model architecture (common transformer-like params; not all models use all)
+    # ============================
     parser.add_argument('--expand', type=int, default=2, help='expansion factor for Mamba')
     parser.add_argument('--d_conv', type=int, default=4, help='conv kernel size for Mamba')
     parser.add_argument('--top_k', type=int, default=5, help='for TimesBlock')
@@ -112,6 +123,11 @@ if __name__ == '__main__':
         '--n_period', type=int, default=3,
         help='Number of Periods'
     )
+    # Enable legacy retrieval branch in RAFT if desired
+    parser.add_argument(
+        '--use_legacy_retrieval', action=BooleanOptionalAction, default=False,
+        help='Use legacy RetrievalTool branch in RAFT (default: False)'
+    )
     parser.add_argument(
         '--topm', type=int, default=20,
         help='Number of Retrievals (legacy)'
@@ -122,7 +138,9 @@ if __name__ == '__main__':
         help='Top-K for retrieval (used by TimeRAF)'
     )
 
-    # Retrieval backend options
+    # ============================
+    # Retrieval backend options (shared by RAFT/PhaseFormerRA/TimeRAF etc.)
+    # ============================
     parser.add_argument('--retrieval_backend', type=str, default='default',
                         help='retrieval backend: [default|faiss|mse|cosine|torch]')
     parser.add_argument('--faiss_index', type=str, default='ivf_flat',
@@ -133,24 +151,54 @@ if __name__ == '__main__':
     parser.add_argument('--faiss_nprobe', type=int, default=16, help='faiss IVF nprobe at query time')
     parser.add_argument('--faiss_pq_m', type=int, default=64, help='faiss PQ m (subquantizers)')
     parser.add_argument('--faiss_pq_bits', type=int, default=8, help='faiss PQ bits per code')
+    # Optional on-disk inverted lists for IVF indexes (saves RAM)
+    parser.add_argument('--faiss_ondisk', action=BooleanOptionalAction, default=False,
+                        help='use on-disk inverted lists for IVF indexes')
+    parser.add_argument('--faiss_ondisk_path', type=str, default='./cache/faiss_invlists_raft.dat',
+                        help='path to FAISS on-disk inverted lists file')
 
-    # Candidate weighting options (model-level). Used by RAFT to convert raw distances/similarities
-    # from retrieval candidates into a probability-like weight via softmax.
+    # Candidate weighting options (used by RAFT to convert raw distances/similarities via softmax)
     parser.add_argument('--candidate_weight_tau', type=float, default=0.1,
                         help='Temperature τ for candidate softmax weighting at model-level (e.g., RAFT)')
 
-    # normalization options for BaselineNR
+    # ============================
+    # BaselineNR normalization options
+    # ============================
     parser.add_argument('--norm_eps', type=float, default=1e-6, help='epsilon for normalization std clamp')
     parser.add_argument('--norm_per_channel', type=int, default=1, help='1: per-channel zscore, 0: overall')
 
+    # ============================
     # PhaseFormerRA options
+    # ============================
     parser.add_argument('--phaseformer_ckpt', type=str, default='/home/niuyiming/RAFT/checkpoints/long_term_forecast_temp_PhaseFormer_ETTh1_ftM_sl96_ll48_pl96_dm512_nh8_el2_dl1_df2048_expand2_dc4_fc1_ebtimeF_dtTrue_test_0/checkpoint.pth', help='path to trained PhaseFormer checkpoint')
     parser.add_argument('--freeze_phaseformer', type=int, default=1, help='freeze PhaseFormer weights in PhaseFormerRA')
 
+    # ============================
     # TimeRAF options
+    # ============================
     parser.add_argument('--grad_to_reranker', type=int, default=1, help='1: main loss updates reranker via alpha; 0: block')
+    parser.add_argument('--rho', type=float, default=0.2,
+                        help='Candidate augmentation probability for TimeRAF (0.0 disables)')
+    parser.add_argument('--tau_m', type=float, default=1.0,
+                        help='Teacher softmax temperature for TimeRAF rerank KL')
+    parser.add_argument('--tau_s', type=float, default=1.0,
+                        help='Reranker softmax temperature for TimeRAF scores')
+    parser.add_argument('--lambda_rerank', type=float, default=0.5,
+                        help='Weight of rerank KL auxiliary loss in TimeRAF')
+    parser.add_argument('--share_towers', action=BooleanOptionalAction, default=True,
+                        help='Share twin-tower MLP weights in TimeRAF reranker (default: True)')
+    parser.add_argument('--tower_dropout', type=float, default=0.0,
+                        help='Dropout rate for TimeRAF reranker towers')
+    # For fusion_hidden, choose a robust default that matches TimeRAF internal min/max heuristic for our config.
+    # For Weather defaults (period_len≈24, enc_in=21, latent_dim=4), flat_dim≈2016, fusion_hidden≈1024.
+    parser.add_argument('--fusion_hidden', type=int, default=1024,
+                        help='Hidden size of TimeRAF fusion MLP (set explicitly to avoid None)')
+    parser.add_argument('--fusion_dropout', type=float, default=0.0,
+                        help='Dropout rate for TimeRAF fusion MLP')
 
-    # PhaseFormer hyperparameters
+    # ============================
+    # PhaseFormer hyperparameters (shared by PhaseFormer/PhaseFormerRA/TimeRAF)
+    # ============================
     parser.add_argument('--latent_dim', type=int, default=128, help='PhaseFormer latent dimension D')
     parser.add_argument('--phase_layers', type=int, default=1, help='Number of cross-phase routing layers')
     parser.add_argument('--phase_encoder_hidden', type=int, default=16, help='Hidden size of phase encoder MLP')
@@ -158,7 +206,9 @@ if __name__ == '__main__':
     parser.add_argument('--phase_num_routers', type=int, default=4, help='Number of routers used in routing attention')
     parser.add_argument('--phase_attn_heads', type=int, default=4, help='Number of attention heads in routing attention')
 
-    # optimization
+    # ============================
+    # Optimization / training loop
+    # ============================
     parser.add_argument('--num_workers', type=int, default=10, help='data loader num workers')
     parser.add_argument('--itr', type=int, default=1, help='experiments times')
     parser.add_argument('--train_epochs', type=int, default=10, help='train epochs')
@@ -170,8 +220,9 @@ if __name__ == '__main__':
     parser.add_argument('--lradj', type=str, default='none', help='adjust learning rate')
     parser.add_argument('--use_amp', action='store_true', help='use automatic mixed precision training', default=False)
 
-    # GPU
-    from argparse import BooleanOptionalAction
+    # ============================
+    # GPU / device selection
+    # ============================
     parser.add_argument('--use_gpu', type=bool, default=True, help='use gpu')
     parser.add_argument('--gpu', type=int, default=None, help='gpu id to use; overrides auto if provided')
     parser.add_argument('--gpu_auto', action=BooleanOptionalAction, default=True,
@@ -181,7 +232,9 @@ if __name__ == '__main__':
     parser.add_argument('--use_multi_gpu', action='store_true', help='use multiple gpus', default=False)
     parser.add_argument('--devices', type=str, default='0,1,2,3', help='device ids of multile gpus')
 
-    # de-stationary projector params
+    # ============================
+    # De-stationary projector params and evaluation options
+    # ============================
     parser.add_argument('--p_hidden_dims', type=int, nargs='+', default=[128, 128],
                         help='hidden layer dimensions of projector (List)')
     parser.add_argument('--p_hidden_layers', type=int, default=2, help='number of hidden layers in projector')
@@ -190,7 +243,9 @@ if __name__ == '__main__':
     parser.add_argument('--use_dtw', type=bool, default=False, 
                         help='the controller of using dtw metric (dtw is time consuming, not suggested unless necessary)')
     
-    # Augmentation
+    # ============================
+    # Data augmentation
+    # ============================
     parser.add_argument('--augmentation_ratio', type=int, default=0, help="How many times to augment")
     parser.add_argument('--seed', type=int, default=0, help="Randomization seed")
     parser.add_argument('--jitter', default=False, action="store_true", help="Jitter preset augmentation")

@@ -7,7 +7,7 @@ import numpy as np
 
 class IRetrievalProcess(ABC):
     """
-    Interface for vector-based retrieval, reranking, and fusion.
+    Interface for vector-based retrieval.
 
     Filters protocol (optional but recommended):
     - retrieve(..., filters: Optional[Dict]) may accept the following keys:
@@ -36,45 +36,39 @@ class IRetrievalProcess(ABC):
         Returns a list of dicts containing at least: {"idx", "score", "meta"}.
         """
 
-    @abstractmethod
-    def rerank(self, query: Any, cands: List[Dict]) -> List[Dict]:
-        """Optionally rerank candidates given raw query/context."""
 
-    @abstractmethod
-    def fuse(self, lists: List[List[Dict]]) -> List[Dict]:
-        """Fuse multiple candidate lists (e.g., different retrievers) into one ranked list."""
+    # Optional batch API with a sensible default fallback
+    def retrieve_batch(
+        self,
+        query_matrix: np.ndarray,
+        top_k: int = 20,
+        filters_list: Optional[List[Optional[Dict]]] = None,
+    ) -> List[List[Dict]]:
+        """
+        Retrieve for a batch of queries of shape (B, D).
+        filters_list may be:
+          - None: no filters for all queries
+          - [Dict or None] with length B: per-query filters
+          - [single Dict]: applied to all queries
+        Returns a list (length B) of retrieval result lists.
+        """
+        if query_matrix.ndim != 2:
+            raise ValueError("query_matrix must be 2D (B, D)")
 
+        B = int(query_matrix.shape[0])
+        # Normalize filters_list to per-query list
+        if filters_list is None:
+            per_query: List[Optional[Dict]] = [None] * B
+        elif len(filters_list) == B:
+            per_query = list(filters_list)
+        elif len(filters_list) == 1:
+            per_query = [filters_list[0]] * B
+        else:
+            raise ValueError("filters_list must be None, length 1, or match batch size")
 
-class IBuildableRetrieval(IRetrievalProcess):
-    """
-    Optional extended interface for large-scale, incremental, and persistent indexes.
-
-    Implementations may override these methods to support streaming index build and persistence.
-    Default implementations can delegate to build_index for compatibility.
-    """
-
-    def begin_index(self, dim: int, metric: str = "l2", params: Optional[Dict] = None) -> None:
-        """Initialize index structure with dimension and metric. params may include nlist, nprobe, pq_m, etc."""
-        raise NotImplementedError
-
-    def train(self, train_vectors: np.ndarray) -> None:
-        """Optional: Train codebooks/centroids for IVF/PQ-like indexes. Flat indexes may ignore."""
-        raise NotImplementedError
-
-    def add(self, vectors: np.ndarray, meta: Optional[List[Dict]] = None) -> None:
-        """Incrementally add a batch of vectors to the index."""
-        raise NotImplementedError
-
-    def finalize(self) -> None:
-        """Finalize internal structures after incremental adds."""
-        raise NotImplementedError
-
-    def save(self, path: str) -> None:
-        """Persist index to disk for reuse across runs."""
-        raise NotImplementedError
-
-    def load(self, path: str) -> None:
-        """Load a previously saved index from disk."""
-        raise NotImplementedError
-
+        results: List[List[Dict]] = []
+        for i in range(B):
+            res = self.retrieve(query_matrix[i], top_k=top_k, filters=per_query[i])
+            results.append(res)
+        return results
 

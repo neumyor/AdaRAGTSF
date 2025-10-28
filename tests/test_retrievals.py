@@ -10,7 +10,7 @@ _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from retrieval.process import MSEMemoryRetrieval, CosineMemoryRetrieval, TorchMemoryRetrieval, MaskedRetrieval
+from retrieval.process import MemoryRetrieval, MaskedRetrieval
 from retrieval.masking import SlidingWindowMaskPolicy
 
 
@@ -29,42 +29,47 @@ def _basic_retrieval_checks(retriever, vecs: np.ndarray):
         assert "idx" in d and isinstance(d["idx"], int)
         assert "score" in d and isinstance(d["score"], float)
         assert "rank" in d and isinstance(d["rank"], int)
+        # Unified output schema: raw value and its semantics
+        assert "raw" in d and isinstance(d["raw"], float)
+        assert "kind" in d and d["kind"] in ("distance", "similarity")
 
 
-def test_mse_memory_cpu():
+def test_memory_l2_numpy():
     vecs = _make_dummy_index()
-    r = MSEMemoryRetrieval(use_faiss=False)
+    r = MemoryRetrieval(metric='l2', engine='numpy')
     _basic_retrieval_checks(r, vecs)
 
 
-def test_cosine_memory_cpu():
+def test_memory_cosine_numpy():
     vecs = _make_dummy_index()
-    r = CosineMemoryRetrieval(use_faiss=False)
+    r = MemoryRetrieval(metric='cosine', engine='numpy')
     _basic_retrieval_checks(r, vecs)
 
 
-def test_torch_memory_cpu():
+def test_memory_torch_engine_cpu():
     vecs = _make_dummy_index()
-    r = TorchMemoryRetrieval(temperature=0.1)
+    r = MemoryRetrieval(metric='cosine', engine='torch')
     _basic_retrieval_checks(r, vecs)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA not available')
-def test_torch_memory_cuda_similarity():
+def test_memory_torch_engine_cuda():
     vecs = _make_dummy_index()
-    r = TorchMemoryRetrieval(temperature=0.1)
+    r = MemoryRetrieval(metric='cosine', engine='torch')
     r.build_index(vecs)
-    # move internal index to cuda to exercise GPU path implicitly via tensor ops
+    # Move internal index tensor to CUDA to exercise GPU path
     r.index = r.index.cuda()
     q = vecs[1]
     out = r.retrieve(q, top_k=5)
-    assert len(out) > 0
+    assert isinstance(out, list) and len(out) > 0
+    for d in out:
+        assert "raw" in d and "kind" in d
 
 
 def test_masked_retrieval_sliding_window():
     N, D = 40, 8
     vecs = _make_dummy_index(N=N, D=D)
-    base = CosineMemoryRetrieval(use_faiss=False)
+    base = MemoryRetrieval(metric='cosine', engine='numpy')
     wrapped = MaskedRetrieval(base=base, policy=SlidingWindowMaskPolicy())
     wrapped.build_index(vecs, meta=None)
 

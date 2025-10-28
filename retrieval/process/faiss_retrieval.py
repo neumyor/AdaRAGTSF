@@ -4,7 +4,7 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
-from contracts.retrieval import IBuildableRetrieval
+from contracts.retrieval import IRetrievalProcess
 
 try:
     import faiss  # type: ignore
@@ -14,14 +14,13 @@ except Exception:
     _has_faiss = False
 
 
-class FaissRetrieval(IBuildableRetrieval):
+class FaissRetrieval(IRetrievalProcess):
     """
     FAISS-based retrieval supporting incremental build and persistence.
 
     Notes:
     - metric: "l2" or "ip". For cosine, normalize vectors and use "ip".
-    - index types via params["index"]: "flat", "ivf_flat", "ivf_pq".
-    - Additional params: nlist, nprobe, pq_m, pq_bits, ondisk (bool).
+    - Only flat index is supported (IndexFlatL2 / IndexFlatIP).
     """
 
     def __init__(self, params: Optional[Dict] = None) -> None:
@@ -37,59 +36,14 @@ class FaissRetrieval(IBuildableRetrieval):
     def build_index(self, vectors: np.ndarray, meta: Optional[List[Dict]] = None) -> None:
         dim = vectors.shape[1]
         self.begin_index(dim=dim, metric=self.metric or "l2", params=self.params)
-        # For IVF/PQ we should train before add; basic path: sample up to 256k
-        if self._needs_train():
-            train_sz = min(256_000, vectors.shape[0])
-            sel = np.random.choice(vectors.shape[0], size=train_sz, replace=(train_sz > vectors.shape[0]))
-            self.train(vectors[sel])
         self.add(vectors, meta)
-        self.finalize()
 
     # --- Incremental build API ---
     def begin_index(self, dim: int, metric: str = "l2", params: Optional[Dict] = None) -> None:
         self.dim = int(dim)
         self.metric = metric or "l2"
         self.params = params.copy() if params else {}
-        index_type = self.params.get("index", "flat")
-        if index_type == "flat":
-            self.index = faiss.IndexFlatL2(self.dim) if self.metric == "l2" else faiss.IndexFlatIP(self.dim)
-        elif index_type in ("ivf_flat", "ivf_pq"):
-            nlist = int(self.params.get("nlist", 4096))
-            quantizer = faiss.IndexFlatL2(self.dim) if self.metric == "l2" else faiss.IndexFlatIP(self.dim)
-            if index_type == "ivf_flat":
-                self.index = faiss.IndexIVFFlat(quantizer, self.dim, nlist, faiss.METRIC_L2 if self.metric == "l2" else faiss.METRIC_INNER_PRODUCT)
-            else:
-                pq_m = int(self.params.get("pq_m", 64))
-                pq_bits = int(self.params.get("pq_bits", 8))
-                self.index = faiss.IndexIVFPQ(quantizer, self.dim, nlist, pq_m, pq_bits)
-            nprobe = int(self.params.get("nprobe", 16))
-            self.index.nprobe = nprobe
-            # Optional: On-Disk inverted lists to reduce RAM
-            try:
-                if self.params.get("ondisk", False):
-                    ondisk_path = str(self.params.get("ondisk_path", "faiss_invlists.dat"))
-                    # code_size depends on index type; FAISS exposes .code_size on IVF indexes
-                    code_size = int(getattr(self.index, 'code_size', self.dim * 4))
-                    il = faiss.OnDiskInvertedLists(nlist, code_size, ondisk_path)
-                    self.index.replace_invlists(il)
-                    # Prevent FAISS from attempting to free OnDiskInvertedLists
-                    self.index.own_invlists = False
-            except Exception:
-                # Fallback silently to in-memory lists
-                pass
-        else:
-            raise ValueError(f"Unknown FAISS index type: {index_type}")
-
-    def _needs_train(self) -> bool:
-        from faiss import IndexIVFFlat, IndexIVFPQ
-        return isinstance(self.index, (IndexIVFFlat, IndexIVFPQ))
-
-    def train(self, train_vectors: np.ndarray) -> None:
-        if self.index is None:
-            raise RuntimeError("Index not initialized; call begin_index first")
-        if self._needs_train():
-            if not self.index.is_trained:  # type: ignore[attr-defined]
-                self.index.train(train_vectors)
+        self.index = faiss.IndexFlatL2(self.dim) if self.metric == "l2" else faiss.IndexFlatIP(self.dim)
 
     def add(self, vectors: np.ndarray, meta: Optional[List[Dict]] = None) -> None:
         if self.index is None:
@@ -100,28 +54,16 @@ class FaissRetrieval(IBuildableRetrieval):
                 self.meta = []
             self.meta.extend(meta)
 
-    def finalize(self) -> None:
-        # No-op for current FAISS types; kept for interface parity
-        pass
-
-    def save(self, path: str) -> None:
-        if self.index is None:
-            raise RuntimeError("Index not built")
-        faiss.write_index(self.index, path)
-
-    def load(self, path: str) -> None:
-        self.index = faiss.read_index(path)
-
     # --- Query ---
     def retrieve(self, query_vec: np.ndarray, top_k: int = 20, filters: Optional[Dict] = None) -> List[Dict]:
         assert self.index is not None
         k = min(top_k, self.index.ntotal)
         q = query_vec.reshape(1, -1).astype(np.float32)
-        # For cosine be sure vectors/queries were normalized by caller (policy decision)
+
         scores, idx = self.index.search(q, k)
         scores = scores[0]
         idx = idx[0]
-        # Client-side filters (exclude/allow) if provided
+
         if filters:
             allow = set(filters.get("allow_indices", [])) if filters.get("allow_indices") else None
             exclude = set(filters.get("exclude_indices", [])) if filters.get("exclude_indices") else set()
@@ -131,29 +73,106 @@ class FaissRetrieval(IBuildableRetrieval):
                 pairs = [(i, s) for (i, s) in zip(idx.tolist(), scores.tolist()) if i not in exclude]
         else:
             pairs = list(zip(idx.tolist(), scores.tolist()))
+            
         result: List[Dict] = []
         kind = 'distance' if self.metric == 'l2' else 'similarity'
         metric_name = 'l2' if self.metric == 'l2' else 'ip'
-        for rank, (i, sc) in enumerate(pairs[:k]):
+
+        take = pairs[:k]
+        ids_np = np.asarray([i for (i, _) in take], dtype=np.int64)
+        cand_vecs = self._reconstruct(ids_np)
+
+        for rank, pair in enumerate(take):
+            i, sc = pair
+            vec = cand_vecs[rank]
             result.append({
                 "idx": int(i),
-                # raw: FAISS native output — L2 distance or inner-product similarity
-                "raw": float(sc),
+                "raw": vec,
                 "kind": kind,
                 "metric": metric_name,
-                # score kept for backward-compatibility (=raw)
                 "score": float(sc),
                 "meta": None if self.meta is None else self.meta[i] if 0 <= i < len(self.meta) else None,
                 "rank": rank,
             })
         return result
 
-    def rerank(self, query, cands: List[Dict]) -> List[Dict]:
-        return cands
+    def _reconstruct(self, ids: np.ndarray) -> np.ndarray:
+        if self.index is None:
+            raise RuntimeError("Index not built")
 
-    def fuse(self, lists: List[List[Dict]]) -> List[Dict]:
-        merged = [d for lst in lists for d in lst]
-        merged.sort(key=lambda x: x.get("score", 0.0), reverse=True)
-        return merged
+        ids_i64 = ids.astype(np.int64)
+        out: List[np.ndarray] = []
 
+        for i in ids_i64.tolist():
+            v = self.index.reconstruct(int(i))
+            out.append(np.array(v, dtype=np.float32))
+
+        return np.stack(out, axis=0) if len(out) > 0 else np.zeros((0, self.dim), dtype=np.float32)
+
+
+    # --- Batch Query ---
+    def retrieve_batch(
+        self,
+        query_matrix: np.ndarray,
+        top_k: int = 20,
+        filters_list: Optional[List[Optional[Dict]]] = None,
+    ) -> List[List[Dict]]:
+        assert self.index is not None
+        if query_matrix.ndim != 2:
+            raise ValueError("query_matrix must be 2D (B, D)")
+        B = int(query_matrix.shape[0])
+
+        # Normalize filters_list to per-query list
+        if filters_list is None:
+            per_query: List[Optional[Dict]] = [None] * B
+        elif len(filters_list) == B:
+            per_query = list(filters_list)
+        elif len(filters_list) == 1:
+            per_query = [filters_list[0]] * B
+        else:
+            raise ValueError("filters_list must be None, length 1, or match batch size")
+
+        k = min(int(top_k), self.index.ntotal)
+        Q = query_matrix.astype(np.float32)
+        scores_all, idx_all = self.index.search(Q, k)
+
+        results: List[List[Dict]] = []
+        kind = 'distance' if self.metric == 'l2' else 'similarity'
+        metric_name = 'l2' if self.metric == 'l2' else 'ip'
+
+        for b in range(B):
+            filters = per_query[b]
+            if filters:
+                allow = set(filters.get("allow_indices", [])) if filters.get("allow_indices") else None
+                exclude = set(filters.get("exclude_indices", [])) if filters.get("exclude_indices") else set()
+            else:
+                allow = None
+                exclude = set()
+
+            scores = scores_all[b].tolist()
+            idxs = idx_all[b].tolist()
+            pairs = [(int(i), float(s)) for i, s in zip(idxs, scores)]
+            if allow is not None:
+                pairs = [(i, s) for (i, s) in pairs if i in allow and i not in exclude]
+            else:
+                pairs = [(i, s) for (i, s) in pairs if i not in exclude]
+
+            take = pairs[:k]
+            ids_np = np.asarray([i for (i, _) in take], dtype=np.int64)
+            cand_vecs = self._reconstruct(ids_np)
+
+            cur: List[Dict] = []
+            for rank, (i, sc) in enumerate(take):
+                vec = cand_vecs[rank]
+                cur.append({
+                    "idx": int(i),
+                    "raw": vec,
+                    "kind": kind,
+                    "metric": metric_name,
+                    "score": float(sc),
+                    "meta": None if self.meta is None else self.meta[i] if 0 <= i < len(self.meta) else None,
+                    "rank": rank,
+                })
+            results.append(cur)
+        return results
 

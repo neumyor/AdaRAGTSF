@@ -1,0 +1,45 @@
+# Core dependencies for RAFT (Retrieval-Augmented Forecasting of Time-series)
+# Project compatible with Python >= 3.9.13
+
+# Deep Learning Framework (GPU builds via CUDA 12.1 wheels)
+# If your CUDA runtime differs, change the index URL accordingly (e.g., cu124)
+--index-url https://download.pytorch.org/whl/cu121
+torch==2.4.1
+torchaudio==2.4.1  # Optional, but recommended for audio processing
+torchvision==0.19.1  # Optional, for vision tasks
+
+# Numerical computing
+numpy>=1.24.3
+
+# Data processing
+pandas
+
+# Machine learning utilities
+scikit-learn
+
+# Progress bars
+tqdm
+
+# Visualization
+matplotlib
+
+# Scientific computing
+scipy
+
+# Tensor operations
+einops
+
+# Time series analysis
+statsmodels
+sktime
+
+# Unit root tests (optional, for ADF testing)
+arch
+
+# Optional: FAISS for efficient similarity search (GPU build recommended via conda)
+# faiss-gpu>=1.7.0
+
+# Development and testing (optional)
+pytest  # For running tests
+filelock  # File locking utilities
+

@@ -12,12 +12,18 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import logging
 
+from tqdm import tqdm
 from models import PhaseFormer as PhaseFormerMod
 from features.vectorizers.timeraf_vectorizer import TimeRAFVectorizer
-from retrieval.process import MemoryRetrieval
+from retrieval.process import MemoryRetrieval, FaissRetrieval
 from retrieval.process.wrappers import MaskedRetrieval
 from retrieval.masking import SlidingWindowMaskPolicy
+
+# Module-level logger
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 
 class MLP(nn.Module):
@@ -42,6 +48,7 @@ class Model(nn.Module):
         super().__init__()
 
         # basic configs
+        # Window and model hyperparameters pulled from configs
         self.seq_len = configs.seq_len
         self.pred_len = configs.pred_len
         self.enc_in = configs.enc_in
@@ -54,6 +61,8 @@ class Model(nn.Module):
         self.grad_to_reranker = bool(getattr(configs, 'grad_to_reranker', True))
 
         # Load frozen PhaseFormer backbone
+        # PhaseFormer is used solely as a representation+pseudo-decoder; its weights are frozen.
+        # We keep it on CPU by default and move it to the needed device on demand.
         self.phaseformer = PhaseFormerMod.Model(configs).to(torch.device('cpu'))
         ckpt = getattr(configs, 'phaseformer_ckpt', '')
         assert os.path.exists(ckpt), f"PhaseFormer checkpoint not found: {ckpt}"
@@ -63,15 +72,45 @@ class Model(nn.Module):
         self.phaseformer.eval()
         self._pf_runtime_device = torch.device('cpu')
 
-        # Vectorizer and retriever
+        # Vectorizer encodes an input window via PhaseFormer into flattened vector v.
         self.vectorizer = TimeRAFVectorizer(self.phaseformer, seq_len=self.seq_len, channels=self.enc_in)
+
+        # Retrieval backend & parameters (aligned with RAFT)
+        self.retrieval_backend = str(getattr(configs, 'retrieval_backend', 'memory')).lower()  # 'memory' | 'faiss'
+        self.faiss_index = str(getattr(configs, 'faiss_index', 'ivf_flat'))
+        self.faiss_nlist = int(getattr(configs, 'faiss_nlist', 4096))
+        self.faiss_nprobe = int(getattr(configs, 'faiss_nprobe', 16))
+        self.faiss_pq_m = int(getattr(configs, 'faiss_pq_m', 64))
+        self.faiss_pq_bits = int(getattr(configs, 'faiss_pq_bits', 8))
+        # Metric for FAISS: 'l2' (distance) or 'ip' (inner product). For cosine-like, prefer 'ip' with L2-normalized vectors.
+        self.faiss_metric = str(getattr(configs, 'faiss_metric', 'l2')).lower()
+
         # 统一遮蔽：仅在训练阶段应用滑动窗口自遮蔽（通过 context 控制）
-        self.retriever = MaskedRetrieval(
-            base=MemoryRetrieval(metric='cosine', engine='numpy'),
-            policy=SlidingWindowMaskPolicy(),
-        )
+        if self.retrieval_backend == 'faiss':
+            # FAISS backend: choose index type and metric; prefer 'ip' when emulating cosine (with L2-normalized vectors)
+            params = {
+                'index': self.faiss_index,
+                'nlist': self.faiss_nlist,
+                'nprobe': self.faiss_nprobe,
+                'pq_m': self.faiss_pq_m,
+                'pq_bits': self.faiss_pq_bits,
+            }
+            base = FaissRetrieval(params=params)
+            base.metric = 'ip' if self.faiss_metric == 'ip' else 'l2'
+            self.retriever = MaskedRetrieval(
+                base=base,
+                policy=SlidingWindowMaskPolicy(),
+            )
+        else:
+            # In-memory backend: cosine similarity with client-side masking
+            self.retriever = MaskedRetrieval(
+                base=MemoryRetrieval(metric='cosine', engine='numpy'),
+                policy=SlidingWindowMaskPolicy(),
+            )
 
         # Dimensions for towers and fusion
+        # PhaseFormer exposes period_len (token count L) and latent_dim D per channel; we form:
+        #   h_tokens = L, h_dim = C*D, flat_dim = L*C*D
         self.period_len = self.phaseformer.period_len
         self.latent_dim = self.phaseformer.latent_dim
         self.h_tokens = self.period_len  # n = L (tokens per period length)
@@ -80,6 +119,7 @@ class Model(nn.Module):
         self.flat_dim = self.h_tokens * self.h_dim
 
         # Reranker twin towers (shared weights by default)
+        # Two MLP towers project flattened query/candidate vectors to a shared space; dot-product yields scores.
         tower_hidden = [256, 256]  # default 3-layer incl. output
         self.share_towers = bool(getattr(configs, 'share_towers', True))
         if self.share_towers:
@@ -91,16 +131,10 @@ class Model(nn.Module):
             self.tower_c = MLP(self.flat_dim, tower_hidden, 256, dropout=float(getattr(configs, 'tower_dropout', 0.0)))
 
         # Fusion MLP: maps concat(flatten(x̃), flatten(c_i)) to flattened prompt of shape (n*d)
+        # The fusion network produces a prompt that is added to the query latent tokens and then decoded by PhaseFormer.
         fusion_hidden = int(getattr(configs, 'fusion_hidden', min(4096, max(1024, self.flat_dim // 2))))
         self.fusion_mlp = MLP(self.flat_dim * 2, [fusion_hidden], self.flat_dim, dropout=float(getattr(configs, 'fusion_dropout', 0.0)))
-
-        # Buffers for KB
-        self._prepared = False
-        # Store only flattened vectors to save memory; reconstruct h on-the-fly when needed
-        self.kb_v_train: Optional[np.ndarray] = None  # (N, L*C*D)
-        self.kb_v_train_torch: Optional[torch.Tensor] = None  # torch mirror (CPU) for fast indexing
-        # Cached top-k indices per split
-        self._topk_indices: Dict[str, Optional[np.ndarray]] = {"train": None, "valid": None, "test": None}
+        
         # Cache directory and signature helpers
         self._cache_dir = os.path.join('./cache', 'timeraf')
         try:
@@ -111,28 +145,38 @@ class Model(nn.Module):
 
         # Training signal: only towers and fusion are trainable
         self.should_train = True
+        self._prepared = False
+        self.retrieval_dict: Dict[str, torch.Tensor] = {}
+        # Batched vectorization to cap memory usage
+        self.encode_batch_size = int(getattr(configs, 'encode_batch_size', 256))
 
     # ---- Helpers to use backbone predictor ----
     @torch.no_grad()
     def _forward_phaseformer_to_Z(self, x: torch.Tensor):
         target_device = x.device
+        # Ensure backbone lives on the same device as inputs to avoid transfers inside the loop
         if self._pf_runtime_device != target_device:
             self.phaseformer.to(target_device)
             self._pf_runtime_device = target_device
         pf = self.phaseformer
         x = x.float()
+        # Optional RevIN normalization (time-wise per variable); keep stats for denormalization
         if pf.use_revin:
             x_in, stats = pf.revin.normalize(x)
         else:
             x_in, stats = x, None
+        # Channel-first for period partitioning: (B,L,C) -> (B,C,L)
         x_ch_first = x_in.permute(0, 2, 1).contiguous()
         if pf.pad_seq_len > 0:
             x_ch_first = F.pad(x_ch_first, (0, pf.pad_seq_len), mode='circular')
         B, C, L_total = x_ch_first.shape
+        # Split into periods, then switch to phase view (B,C,L,P_in)
         x_periods = x_ch_first.view(B, C, pf.num_periods_input, pf.period_len)
         phase_series = pf._to_phase_series(x_periods)
         Z = pf.embedding(phase_series)
         phase_series_cur = phase_series
+
+        # Routing stack: propagate via cross-phase attention; intermediate layers output next phase_series
         for layer_index, unit in enumerate(pf.routing_layers):
             Z, y_phase_steps_p_in = unit(phase_series_cur, Z)
             if layer_index < len(pf.routing_layers) - 1:
@@ -141,6 +185,7 @@ class Model(nn.Module):
 
     def _predict_from_Z(self, Z: torch.Tensor, stats):
         pf = self.phaseformer
+        # Decode latent tokens into future phase steps and reassemble into the forecast horizon
         y_phase_steps = pf.predictor(Z)
         y_periods = pf._from_phase_steps_to_periods(y_phase_steps)
         B, C, P_out, L = y_periods.shape
@@ -153,91 +198,150 @@ class Model(nn.Module):
     # ---- KB preparation ----
     @torch.no_grad()
     def prepare_dataset(self, train_data, valid_data, test_data):
-        # Build a cache signature
+        # Build cache signature consistent with RAFT-style caching
         sig = (
             f"tr{len(train_data)}_va{len(valid_data)}_te{len(test_data)}_"
-            f"sl{self.seq_len}_pl{self.pred_len}_c{self.enc_in}_L{self.h_tokens}_D{self.latent_dim}_topk{self.topk}_ckpt{self._ckpt_tag}"
+            f"sl{self.seq_len}_pl{self.pred_len}_c{self.enc_in}_"
+            f"topk{self.topk}_backend{getattr(self, 'retrieval_backend', 'memory')}_"
+            f"metric{getattr(self, 'faiss_metric', 'l2')}_pf{self._ckpt_tag}"
         )
-        f_kb = os.path.join(self._cache_dir, f"{sig}_kb_v_train.npy")
-        f_topk_train = os.path.join(self._cache_dir, f"{sig}_topk_train.npy")
-        f_topk_valid = os.path.join(self._cache_dir, f"{sig}_topk_valid.npy")
-        f_topk_test = os.path.join(self._cache_dir, f"{sig}_topk_test.npy")
+        f_train = os.path.join(self._cache_dir, f"{sig}_train.pt")
+        f_valid = os.path.join(self._cache_dir, f"{sig}_valid.pt")
+        f_test  = os.path.join(self._cache_dir, f"{sig}_test.pt")
 
-        # Try loading from cache
-        cache_ok = os.path.exists(f_kb) and os.path.exists(f_topk_train) and os.path.exists(f_topk_valid) and os.path.exists(f_topk_test)
-        if cache_ok:
+        # Try to load cached top-k results (dict with 'idx' LongTensor (K,N) and 'vec' FloatTensor (K,N,D))
+        if os.path.exists(f_train) and os.path.exists(f_valid) and os.path.exists(f_test):
             try:
-                self.kb_v_train = np.load(f_kb)
-                self._topk_indices['train'] = np.load(f_topk_train)
-                self._topk_indices['valid'] = np.load(f_topk_valid)
-                self._topk_indices['test'] = np.load(f_topk_test)
-                self.retriever.build_index(self.kb_v_train, meta=None)
-                # Build torch mirror for fast candidate gathering
-                try:
-                    t = torch.from_numpy(self.kb_v_train)
-                    self.kb_v_train_torch = t.pin_memory() if torch.cuda.is_available() else t
-                except Exception:
-                    self.kb_v_train_torch = torch.tensor(self.kb_v_train, dtype=torch.float32)
+                obj_tr = torch.load(f_train, map_location='cpu')
+                obj_va = torch.load(f_valid, map_location='cpu')
+                obj_te = torch.load(f_test,  map_location='cpu')
+
+                def _normalize_loaded(x):
+                    return {'idx': x['idx'].cpu().long(), 'vec': (x.get('vec', None).cpu() if isinstance(x.get('vec', None), torch.Tensor) else None)}
+
+                self.retrieval_dict['train'] = _normalize_loaded(obj_tr)
+                self.retrieval_dict['valid'] = _normalize_loaded(obj_va)
+                self.retrieval_dict['test']  = _normalize_loaded(obj_te)
                 self._prepared = True
-                print('TimeRAF: 从缓存加载完成')
+                logger.info('TimeRAF: 从缓存加载检索Top-K结果完成')
                 return
             except Exception:
-                # Fall through to rebuild
                 pass
 
-        # Recompute kb_v_train
-        kb_v: List[np.ndarray] = []
-        for i in range(len(train_data)):
-            _, seq_x, _, _, _ = train_data[i]
-            _, v = self.vectorizer.latent_h_and_v(np.asarray(seq_x, dtype=np.float32))
-            kb_v.append(v)
-        self.kb_v_train = np.stack(kb_v, axis=0) if len(kb_v) > 0 else np.zeros((0, self.flat_dim), dtype=np.float32)
-        # Build index for retrieval
-        self.retriever.build_index(self.kb_v_train, meta=None)
-        # torch mirror (CPU) for fast candidate gathering
-        try:
-            t = torch.from_numpy(self.kb_v_train)
-            self.kb_v_train_torch = t.pin_memory() if torch.cuda.is_available() else t
-        except Exception:
-            self.kb_v_train_torch = torch.tensor(self.kb_v_train, dtype=torch.float32)
+        # 1) Encode train corpus (batched) and build single retrieval index
+        Ntr = len(train_data)
+        if Ntr == 0:
+            raise ValueError("No training data provided")
+        parts: List[np.ndarray] = []
+        bs = max(1, int(self.encode_batch_size))
+        for s in range(0, Ntr, bs):
+            e = min(Ntr, s + bs)
+            xs = []
+            for i in range(s, e):
+                _, seq_x, _, _, _ = train_data[i]
+                xs.append(np.asarray(seq_x))
+            batch = np.stack(xs, axis=0)  # (b,S,C)
+            v = self.vectorizer.encode(batch).astype(np.float32)  # (b, flat_dim)
+            parts.append(v)
+        V_tr = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
 
-        # Helper: compute top-k indices for an arbitrary dataset
-        def compute_topk_indices(ds) -> np.ndarray:
-            n = len(ds)
-            k_eff = int(min(self.topk, self.kb_v_train.shape[0]))
-            out = np.zeros((n, k_eff), dtype=np.int64)
-            for j in range(n):
-                _, seq_x, _, _, _ = ds[j]
-                _, q = self.vectorizer.latent_h_and_v(np.asarray(seq_x, dtype=np.float32))
-                # 训练 split 才传递遮蔽上下文；valid/test 不传，等价于关闭遮蔽
+        logger.info(f"TimeRAF: 构建训练集向量库完成，向量库大小为 {V_tr.shape[0]}, 向量维度为 {V_tr.shape[1]}")
+
+        # Normalize for FAISS-IP (cosine-like)
+        if self.retrieval_backend == 'faiss' and getattr(self, 'faiss_metric', 'l2') == 'ip':
+            norms = np.linalg.norm(V_tr, axis=1, keepdims=True) + 1e-12
+            V_tr_use = V_tr / norms
+        else:
+            V_tr_use = V_tr
+
+        # Build index
+        self.retriever.build_index(V_tr_use, meta=None)
+
+        # 2) Precompute Top-K per split: both indices (K,N) and vectors (K,N,D)
+        def _precompute_topk(ds, split: str):
+            N = len(ds)
+
+            if N == 0:
+                idx_t = torch.zeros((self.topk, 0), dtype=torch.long)
+                vec_t = torch.zeros((self.topk, 0, V_tr_use.shape[1]), dtype=torch.float32)
+                return {'idx': idx_t, 'vec': vec_t}
+
+            X_list = []
+            for i in range(N):
+                _, seq_x, _, _, _ = ds[i]
+                X_list.append(np.asarray(seq_x))
+
+            X = np.stack(X_list, axis=0)  # (N,S,C)
+            V_q = self.vectorizer.encode(X).astype(np.float32)  # (N,flat_dim)
+
+            if self.retrieval_backend == 'faiss' and getattr(self, 'faiss_metric', 'l2') == 'ip':
+                q_norms = np.linalg.norm(V_q, axis=1, keepdims=True) + 1e-12
+                V_q = V_q / q_norms
+
+            I = np.zeros((self.topk, N), dtype=np.int64)
+            V = np.zeros((self.topk, N, V_tr_use.shape[1]), dtype=np.float32)
+            context_base = {
+                'n_train': int(Ntr),
+                'seq_len': int(self.seq_len),
+                'pred_len': int(self.pred_len),
+            }
+
+            for i in tqdm(range(N), desc=f"TimeRAF: 预计算{split}检索(分周期)"):
                 filters = None
-                # 在 prepare 阶段我们正在为不同 split 预计算：由调用方设置
-                # 这里通过参数 n 和 j 近似构建上下文
-                # 注意：缓存的 Top-K 用于后续 forward；训练时 forward 仍会应用遮蔽
-                cands = self.retriever.retrieve(q, top_k=k_eff, filters=filters)
-                idxs = [d['idx'] for d in cands]
-                out[j, :len(idxs)] = np.asarray(idxs, dtype=np.int64)
-            return out
+                if split == 'train':
+                    filters = {'context': {**context_base, 'current_index': int(i)}}
 
-        # Compute and cache top-k per split
-        print('TimeRAF: 预计算训练集 Top-K 目标...')
-        self._topk_indices['train'] = compute_topk_indices(train_data)
-        print('TimeRAF: 预计算验证集 Top-K 目标...')
-        self._topk_indices['valid'] = compute_topk_indices(valid_data)
-        print('TimeRAF: 预计算测试集 Top-K 目标...')
-        self._topk_indices['test'] = compute_topk_indices(test_data)
-        print('TimeRAF: 预计算完成')
-        # Save to cache
+                q = V_q[i]
+                cands = self.retriever.retrieve(q, top_k=self.topk, filters=filters)
+                idxs = []
+                vecs = []
+
+                for d in cands:
+                    idx_val = int(d.get('idx', -1))
+                    if idx_val < 0:
+                        logging.warning(f"TimeRAF: Invalid index value {idx_val} for candidate {d}")
+                        continue
+
+                    raw = d.get('raw', None)
+                    if isinstance(raw, (list, np.ndarray)):
+                        vecs.append(np.asarray(raw, dtype=np.float32))
+                    else:
+                        raise ValueError(f"TimeRAF: Invalid raw vector for candidate {d}")
+
+                    idxs.append(idx_val)
+
+                if len(idxs) == 0:
+                    fill_idx = 0
+                    I[:, i] = np.asarray([fill_idx] * self.topk, dtype=np.int64)
+                    V[:, i, :] = np.zeros((self.topk, V_tr_use.shape[1]), dtype=np.float32)
+                elif len(idxs) < self.topk:
+                    pad_idx = idxs[-1]
+                    pad_vec = vecs[-1]
+                    idxs = idxs + [pad_idx] * (self.topk - len(idxs))
+                    vecs = vecs + [pad_vec] * (self.topk - len(vecs))
+                    I[:, i] = np.asarray(idxs[: self.topk], dtype=np.int64)
+                    V[:, i, :] = np.asarray(vecs[: self.topk], dtype=np.float32)
+                else:
+                    I[:, i] = np.asarray(idxs[: self.topk], dtype=np.int64)
+                    V[:, i, :] = np.asarray(vecs[: self.topk], dtype=np.float32)
+
+            return {'idx': torch.as_tensor(I, dtype=torch.long), 'vec': torch.as_tensor(V, dtype=torch.float32)}
+
+        self.retrieval_dict['train'] = _precompute_topk(train_data, 'train')
+        self.retrieval_dict['valid'] = _precompute_topk(valid_data, 'valid')
+        self.retrieval_dict['test']  = _precompute_topk(test_data,  'test')
+
+        # Save cache
         try:
-            np.save(f_kb, self.kb_v_train)
-            np.save(f_topk_train, self._topk_indices['train'])
-            np.save(f_topk_valid, self._topk_indices['valid'])
-            np.save(f_topk_test, self._topk_indices['test'])
+            torch.save(self.retrieval_dict['train'], f_train)
+            torch.save(self.retrieval_dict['valid'], f_valid)
+            torch.save(self.retrieval_dict['test'],  f_test)
         except Exception:
             pass
 
         self._prepared = True
-
+        return
+        
     # ---- Core forward ----
     def _reranker_scores(self, v_q: torch.Tensor, v_c: torch.Tensor) -> torch.Tensor:
         # v_q: (K, d) or (d,), v_c: (K, d)
@@ -257,26 +361,35 @@ class Model(nn.Module):
         p = p_flat.view(self.h_tokens, self.h_dim)  # (L, d)
         return p
 
-    def _maybe_augment(self, cand_indices: List[int]) -> List[int]:
-        if self.training and self.rho > 0.0 and len(cand_indices) > 0 and self.kb_v_train is not None and self.kb_v_train.shape[0] > 0:
-            k = len(cand_indices)
-            num_replace = int(max(0, round(self.rho * k)))
-            if num_replace > 0:
-                replace_idx = np.random.choice(k, size=num_replace, replace=False)
-                pool = np.arange(self.kb_v_train.shape[0])
-                rand_fill = np.random.choice(pool, size=num_replace, replace=True).tolist()
-                cand_indices = cand_indices.copy()
-                for j, ridx in enumerate(replace_idx.tolist()):
-                    cand_indices[ridx] = rand_fill[j]
-        return cand_indices
+    def _maybe_augment(self, vc_t: torch.Tensor) -> torch.Tensor:
+        # Replace a fraction (rho) of candidate vectors with random vectors from the precomputed train pool
+        try:
+            if self.training and self.rho > 0.0 and isinstance(self.retrieval_dict.get('train', None), dict):
+                K_eff = int(vc_t.shape[0])
+                if K_eff <= 0:
+                    return vc_t
+                num_replace = int(max(0, round(self.rho * K_eff)))
+                if num_replace > 0:
+                    pool = self.retrieval_dict['train'].get('vec', None)  # (K_pool, N_pool, D) on CPU
+                    if isinstance(pool, torch.Tensor) and pool.dim() == 3 and pool.shape[2] == vc_t.shape[1]:
+                        K_pool, N_pool, _ = pool.shape
+                        replace_idx = torch.randperm(K_eff)[:num_replace]
+                        k_ids = torch.randint(low=0, high=K_pool, size=(num_replace,), dtype=torch.long)
+                        n_ids = torch.randint(low=0, high=N_pool, size=(num_replace,), dtype=torch.long)
+                        repl = pool[k_ids, n_ids, :]  # (num_replace, D), CPU
+                        vc_t[replace_idx] = repl.to(vc_t.device, dtype=vc_t.dtype, non_blocking=True)
+        except Exception:
+            # Best-effort augmentation; safely ignore failures
+            pass
+        return vc_t
 
     def forward(self, x_enc: torch.Tensor, index: torch.Tensor, mode: str = 'train', y_true: Optional[torch.Tensor] = None):
         # y_true is only used in training to supervise reranking via an auxiliary KL loss.
         # In validation/test (or when not provided), training-only paths are disabled.
-        assert self._prepared, "Call prepare_dataset() before forward()"
+        assert self._prepared, "TimRAF is a RAF model, MUST call prepare_dataset() before forward()"
         device = x_enc.device
+
         B = x_enc.shape[0]
-        # Only keep y_true in train mode; force None otherwise to disable training-only logic.
         y_true = y_true if (mode == 'train' and y_true is not None) else None
 
         # Compute current Z and stats, derive h_q and v_q for each sample
@@ -291,67 +404,57 @@ class Model(nn.Module):
 
         for b in range(B):
             Z_b = Z_batch[b]  # (C,L,D)
-            h_q = Z_b.permute(1, 0, 2).contiguous().view(L, C * D).detach().cpu()  # (L, C*D)
-            v_q = h_q.reshape(-1).numpy().astype(np.float32)  # (L*C*D,)
+            # Query tokens (L, C*D) and flattened vector (L*C*D) on device
+            h_q_tokens = Z_b.permute(1, 0, 2).contiguous().view(L, C * D)
+            q_flat = h_q_tokens.reshape(-1)
 
-            # Retrieve top-K: prefer cached indices when available
-            cached = self._topk_indices.get(mode, None)
-            if cached is not None and isinstance(cached, np.ndarray) and cached.shape[0] > int(index[b]):
-                cand_indices = cached[int(index[b])].tolist()
-            else:
-                # 训练/验证/测试阶段：通过 mode 控制是否传递遮蔽上下文
-                filters = None
-                if mode == 'train' and self.kb_v_train is not None:
-                    filters = {
-                        'context': {
-                            'current_index': int(index[b]),
-                            'n_train': int(self.kb_v_train.shape[0]),
-                            'seq_len': int(self.seq_len),
-                            'pred_len': int(self.pred_len),
-                        }
-                    }
-                cands = self.retriever.retrieve(v_q, top_k=self.topk, filters=filters)
-                cand_indices = [d['idx'] for d in cands]
-            cand_indices = self._maybe_augment(cand_indices) if mode == 'train' else cand_indices
+            # Fetch precomputed top-K candidate vectors from retrieval_dict (aligned with dataset index)
+            rd_split = self.retrieval_dict.get(mode, None)
+            idx_b = int(index[b])
+            vc_cpu = rd_split['vec'][:, idx_b, :]  # (K, D) on CPU
+            vc_t = vc_cpu.to(device, dtype=torch.float32, non_blocking=True)
 
-            if len(cand_indices) == 0 or self.kb_v_train is None or self.kb_v_train.shape[0] == 0:
-                # fallback: no fusion
+            # Optional augmentation: replace a fraction of candidates with random train vectors
+            if mode == 'train':
+                vc_t = self._maybe_augment(vc_t)
+
+            # If no candidates available, bypass fusion and decode directly
+            if vc_t is None or vc_t.numel() == 0 or vc_t.shape[0] == 0:
                 Z_in = Z_b.unsqueeze(0).to(device)
                 stats_one = (stats_batch[0][b:b+1], stats_batch[1][b:b+1]) if stats_batch is not None else None
                 y_hat_b = self._predict_from_Z(Z_in, stats_one)
                 y_hat_list.append(y_hat_b)
                 if y_true is not None:
-                    # Training but no candidates/KB: add zero aux loss to keep shapes consistent
                     aux_losses.append(torch.tensor(0.0, device=device))
                 continue
 
-            # Build candidate tensors (vectorized)
-            # Candidate flattened vectors: (K, L*C*D)
-            idx_tensor = torch.tensor(cand_indices, dtype=torch.long, device=self.kb_v_train_torch.device)
-            cand_vecs_cpu = self.kb_v_train_torch.index_select(0, idx_tensor)
-            vc_t = cand_vecs_cpu.to(device, non_blocking=True)
-            # Query flattened vector
-            vq_t = torch.tensor(v_q, dtype=torch.float32, device=device)
+            # For FAISS-IP mode, normalize candidate/query vectors to match retrieval (cosine-like) space
+            vq_t = q_flat
+            if self.retrieval_backend == 'faiss' and getattr(self, 'faiss_metric') == 'ip':
+                vc_t = vc_t / (vc_t.norm(p=2, dim=1, keepdim=True) + 1e-12)
+                vq_t = vq_t / (vq_t.norm(p=2) + 1e-12)
 
             # Reranker scores and weights
+            # Twin-tower dot-product scores with temperature scaling; optionally stop gradients from alpha
             s = self._reranker_scores(vq_t, vc_t)  # (K,)
             alpha = torch.softmax(s / self.tau_s, dim=0)  # (K,)
+
+            # Optional: block main-loss gradients from updating reranker via alpha
             if not self.grad_to_reranker:
-                # Optional: block main-loss gradients from updating reranker via alpha
                 alpha = alpha.detach()
 
             # Prompts per candidate (vectorized)
-            h_q_dev = h_q.to(device)
-            h_q_flat = h_q_dev.reshape(-1)  # (flat_dim,)
+            # For each candidate, condition fusion MLP on [q_flat || v_c_k] to produce a prompt p_k added to h_q_tokens
             K_eff = vc_t.shape[0]
-            z_batch = torch.cat([h_q_flat.unsqueeze(0).expand(K_eff, -1), vc_t], dim=1)  # (K, 2*flat_dim)
+            z_batch = torch.cat([q_flat.unsqueeze(0).expand(K_eff, -1), vc_t], dim=1)  # (K, 2*flat_dim)
             p_flat_batch = self.fusion_mlp(z_batch)  # (K, flat_dim)
             prompts = p_flat_batch.view(K_eff, self.h_tokens, self.h_dim)  # (K, L, d)
 
             # Optional independent fusion predictions for training (batched)
             indep_q = []
             if y_true is not None:
-                x_star_k = h_q_dev.unsqueeze(0).expand(K_eff, -1, -1) + prompts  # (K, L, d)
+                # Teacher predictions per candidate are computed without gradients and used for KL guidance
+                x_star_k = h_q_tokens.unsqueeze(0).expand(K_eff, -1, -1) + prompts  # (K, L, d)
                 Z_star_k = x_star_k.view(K_eff, L, C, D).permute(0, 2, 1, 3).contiguous()  # (K,C,L,D)
                 stats_one = None
                 if stats_batch is not None:
@@ -364,8 +467,8 @@ class Model(nn.Module):
                     y_hat_k = self._predict_from_Z(Z_star_k, stats_one)  # (K, pred_len, C)
                 indep_q.append(y_hat_k)
 
-            # Weighted fusion for final prediction (vectorized over K)
-            x_star = h_q_dev + (alpha.view(-1, 1, 1) * prompts).sum(dim=0)
+            # Weighted fusion over K prompts for the final prediction
+            x_star = h_q_tokens + (alpha.view(-1, 1, 1) * prompts).sum(dim=0)
             Z_star = x_star.view(L, C, D).permute(1, 0, 2).contiguous().unsqueeze(0)
             y_hat_b = self._predict_from_Z(Z_star, (stats_batch[0][b:b+1], stats_batch[1][b:b+1]) if stats_batch is not None else None)
             y_hat_list.append(y_hat_b)
@@ -373,12 +476,8 @@ class Model(nn.Module):
             # Compute rerank KL loss (training-only): align reranker weights (Q) with
             # a teacher distribution (P) derived from per-candidate MSE to y_true.
             if y_true is not None and len(indep_q) > 0:
-                # Prepare ground truth slice for pred_len and channels
                 y_gt_b = y_true[b:b+1]  # (1, L_total, C) in caller; later sliced by trainer
-                # Align shapes with trainer; here we compute per-candidate MSE over final output window
                 preds = torch.cat(indep_q, dim=0)  # (K, pred_len, C)
-                # Trainer later slices feature dims; here we compute on all channels
-                # Broadcast gt to (K, pred_len, C)
                 y_gt = y_gt_b[:, -self.pred_len:, :].expand(preds.shape[0], -1, -1)
                 mse_each = F.mse_loss(preds, y_gt, reduction='none').mean(dim=(1, 2))  # (K,)
                 q_scores = -mse_each.detach()
