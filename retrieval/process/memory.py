@@ -9,7 +9,6 @@ into a single, parameterized implementation.
 Design goals:
 - One codepath for build/retrieve with configurable metric and engine
 - Minimal surface: one-shot build_index (no incremental/persistency)
-- Compatible with MaskedRetrieval for client-side masking/filters
 
 Parameters:
 - metric: 'l2' (equiv. to negative MSE ranking) or 'cosine'

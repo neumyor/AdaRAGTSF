@@ -398,7 +398,15 @@ class Model(nn.Module):
         self.period_len = getattr(configs, "period_len", 24)
 
         # phase dimensions
-        self.latent_dim = getattr(configs, "latent_dim", 4)
+        # Prefer hidden_dim; if provided, derive latent_dim = hidden_dim // period_len.
+        # Otherwise, fall back to latent_dim and set hidden_dim = latent_dim * period_len.
+        if hasattr(configs, "hidden_dim"):
+            self.hidden_dim = int(getattr(configs, "hidden_dim"))
+            assert self.hidden_dim % self.period_len == 0, "hidden_dim must be divisible by period_len so that H = L*D"
+            self.latent_dim = self.hidden_dim // self.period_len
+        else:
+            self.latent_dim = int(getattr(configs, "latent_dim", 4))
+            self.hidden_dim = self.latent_dim * self.period_len
         self.phase_encoder_hidden = getattr(configs, "phase_encoder_hidden", 16)
         self.predictor_hidden = getattr(configs, "predictor_hidden", 32)
 
@@ -504,6 +512,9 @@ class Model(nn.Module):
             dropout=getattr(configs, "predictor_dropout", 0.0),
         )
 
+        # Cache for RevIN stats from the last encode call
+        self._last_revin_stats = None
+
     # phase rearrangement helpers
     @staticmethod
     def _to_phase_series(x_periods):
@@ -520,52 +531,78 @@ class Model(nn.Module):
         """
         Input:  x_enc (B, seq_len, C)
         Output: y_hat (B, pred_len, C)
-        Also returns intermediate Z (B,C,L,D) and future phase values (B,C,L,P_out) for analysis.
+        Implemented via encode -> decode; equivalent to the original pipeline.
         """
-        # 1) RevIN normalization
-        if self.use_revin:
-            # RevIN expects (B, C, L)
-            x_in, stats = self.revin.normalize(x_enc)
-        else:
-            x_in = x_enc.float()
-        # 2) Use original input (no cross-channel fusion)
-        x_fused = x_in  # (B, L, C)
+        # encode expects (B, C, L)
+        x_bcl = x_enc.permute(0, 2, 1).contiguous()
+        H = self.encode(x_bcl)
+        y_hat = self.decode(H)
+        return y_hat
 
-        # 3) Ring padding to full periods
-        x = x_fused.permute(0, 2, 1)  # (B, C, L_total)
-        B, C, L = x.shape
+    # -----------------------------
+    # Backbone API: encode/decode
+    # -----------------------------
+    def encode(self, x_bcl):  # x_bcl: (B, C, L)
+        """
+        Encode (B, C, L) into per-channel latent tokens Z (B, C, L, D),
+        then flatten last two dims to (B, C, H) where H = L * D.
+        Stores RevIN stats for decode.
+        """
+        assert x_bcl.dim() == 3, "encode expects input of shape (B, C, L)"
+        B, C, L = x_bcl.shape
+        assert C == self.enc_in, f"Channel mismatch: got {C}, expected {self.enc_in}"
+
+        # 1) RevIN normalization on (B, L, C)
+        x_lc = x_bcl.permute(0, 2, 1).contiguous()  # (B, L, C)
+        if getattr(self, "use_revin", False):
+            x_in, stats = self.revin.normalize(x_lc)
+            self._last_revin_stats = stats
+        else:
+            x_in = x_lc.float()
+            self._last_revin_stats = None
+
+        # 2) Prepare (B, C, L_total) with circular padding to full periods
+        x = x_in.permute(0, 2, 1).contiguous()  # (B, C, L)
         if self.pad_seq_len > 0:
             x = F.pad(x, (0, self.pad_seq_len), mode="circular")  # (B, C, total_len_in)
 
-        # 4) Split to periods (B, C, P_in, L)
-        x_periods = x.view(B, C, self.num_periods_input, self.period_len)
+        # 3) Split to periods and phase view
+        x_periods = x.view(B, C, self.num_periods_input, self.period_len)  # (B, C, P_in, L)
+        phase_series = self._to_phase_series(x_periods)  # (B, C, L, P_in)
 
-        # 5) Parallel by phase view (B, C, L, P_in)
-        phase_series = self._to_phase_series(x_periods)
-
-        # 6-8) Embedding -> routing layers -> top predictor
-        # Initial latent from embedding
-        Z = self.embedding(phase_series)  # (B, C, L, D)
+        # 4) Embedding and routing to obtain Z: (B, C, L, D)
+        Z = self.embedding(phase_series)
         phase_series_cur = phase_series
-
         for layer_index, unit in enumerate(self.routing_layers):
             Z, y_phase_steps_p_in = unit(phase_series_cur, Z)
             if layer_index < len(self.routing_layers) - 1:
-                # intermediate layers must produce P_in for the next layer
                 phase_series_cur = y_phase_steps_p_in
 
-        # final predictor to produce P_out
-        y_phase_steps = self.predictor(Z)  # (B, C, L, P_out)
+        # 5) Flatten tokens to (B, C, H) with H = L * D
+        Bz, Cz, Lz, Dz = Z.shape
+        assert Lz == self.period_len and Dz == self.latent_dim, "Z shape mismatch with period_len/latent_dim"
+        h_bch = Z.reshape(Bz, Cz, Lz * Dz)
+        return h_bch
 
-        # 9) Reassemble to sequence (B, pred_len, C)
+    def decode(self, H_in):  # H_in: (B, C, H)
+        """
+        Decode into (B, pred_len, C) by reshaping H_in -> Z tokens (B, C, L, D)
+        and using the original predictor path.
+        """
+        assert H_in.dim() == 3, "decode expects input of shape (B, C, H)"
+        B, C, H = H_in.shape
+        L = self.period_len
+        D = self.latent_dim
+        assert H == L * D, "H must equal period_len * latent_dim to reshape back to tokens"
+        Z = H_in.view(B, C, L, D)
+        # Predictor path identical to original forward
+        y_phase_steps = self.predictor(Z)  # (B, C, L, P_out)
         y_periods = self._from_phase_steps_to_periods(y_phase_steps)  # (B, C, P_out, L)
         y_full = y_periods.reshape(B, C, -1)[..., : self.pred_len]  # (B, C, pred_len)
-        y_hat = y_full.permute(0, 2, 1)  # (B, pred_len, C)
-
-        # 10) De-normalization
-        if self.use_revin:
-            y_hat = self.revin.denormalize(y_hat, stats)
-
+        y_hat = y_full.permute(0, 2, 1).contiguous()  # (B, pred_len, C)
+        # Denormalize if RevIN was used during encode
+        if getattr(self, "use_revin", False) and self._last_revin_stats is not None:
+            y_hat = self.revin.denormalize(y_hat, self._last_revin_stats)
         return y_hat
 
 

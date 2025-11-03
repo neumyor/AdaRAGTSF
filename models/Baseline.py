@@ -16,8 +16,7 @@ import torch
 import torch.nn as nn
 import numpy as np
 from features.vectorizers import RawVectorizer
-from retrieval.process import MemoryRetrieval, MaskedRetrieval
-from retrieval.masking import SlidingWindowMaskPolicy
+from retrieval.process import MemoryRetrieval
 
 
 class _ResidualMLP(nn.Module):
@@ -73,11 +72,8 @@ class Model(nn.Module):
 
         # 组件：向量化与检索（统一为 MemoryRetrieval：metric='l2' 等价负 MSE 排序）
         self.vectorizer = RawVectorizer(seq_len=self.seq_len, channels=self.channels)
-        # 统一遮蔽：默认在训练阶段采用滑动窗口自遮蔽
-        self.retriever = MaskedRetrieval(
-            base=MemoryRetrieval(metric='l2', engine='numpy'),
-            policy=SlidingWindowMaskPolicy(),
-        )
+        # 直接使用基础检索器（不使用遮蔽包装器）
+        self.retriever = MemoryRetrieval(metric='l2', engine='numpy')
 
         # 缓存每个 split 的 Top-K 目标序列 (N, K, P, C)
         self.retrieval_topk_targets = {}
@@ -109,17 +105,8 @@ class Model(nn.Module):
         def mse_topk_targets(query_x_np: np.ndarray, topk: int, split: str, i: int):
             # 使用框架检索接口，返回 Top-K 目标序列 (K,P,C)
             q = self.vectorizer.encode_one(query_x_np)
-            filters = None
-            if split == 'train':
-                filters = {
-                    'context': {
-                        'current_index': int(i),
-                        'n_train': int(len(train_data)),
-                        'seq_len': int(self.seq_len),
-                        'pred_len': int(self.pred_len),
-                    }
-                }
-            cands = self.retriever.retrieve(q, top_k=topk, filters=filters)
+            # 不使用遮蔽策略，直接检索
+            cands = self.retriever.retrieve(q, top_k=topk, filters=None)
             if len(cands) == 0:
                 return torch.zeros((0, self.pred_len, self.channels), dtype=torch.float32)
             idxs = [d["idx"] for d in cands]

@@ -23,8 +23,7 @@ from typing import List
 
 from layers.Retrieval import RetrievalTool
 from features.vectorizers import PeriodicVectorizer
-from retrieval.process import MemoryRetrieval, MaskedRetrieval, FaissRetrieval
-from retrieval.masking import SlidingWindowMaskPolicy
+from retrieval.process import MemoryRetrieval, FaissRetrieval
 from tqdm import tqdm
 
 class Model(nn.Module):
@@ -245,8 +244,7 @@ class Model(nn.Module):
                 per_period_vecs[out_i].append(v)
 
         # 为每个有效周期构建一次性索引（cosine），并保留检索器实例用于后续检索
-        from retrieval.masking import SlidingWindowMaskPolicy
-        self._per_period_retrievers: List[MaskedRetrieval] = []
+        self._per_period_retrievers = []
         for out_i in range(Gf):
             index_mat = np.stack(per_period_vecs[out_i], axis=0)  # (N, S*C)
             # Build backend per period
@@ -264,12 +262,12 @@ class Model(nn.Module):
                 if base.metric == 'ip':
                     norms = np.linalg.norm(index_mat, axis=1, keepdims=True) + 1e-12
                     index_mat = index_mat / norms
-                rt = MaskedRetrieval(base=base, policy=SlidingWindowMaskPolicy())
+                rt = base
                 rt.build_index(index_mat.astype(np.float32), meta=None)
             else:
                 base = MemoryRetrieval(metric='cosine', engine='numpy')
-                rt = MaskedRetrieval(base=base, policy=SlidingWindowMaskPolicy())
                 rt.build_index(index_mat.astype(np.float32), meta=None)
+                rt = base
             self._per_period_retrievers.append(rt)
 
         # 基于训练集目标一次性构建“训练域”的分周期目标张量，供所有 split 复用
@@ -294,23 +292,14 @@ class Model(nn.Module):
                     end = (g_idx + 1) * (S * C)
                     q = vec_all[start:end].astype(np.float32)
                     q = q - float(q.mean())  # 去均值（与索引一致）
-                    filters = None
-                    if split == 'train':
-                        filters = {
-                            'context': {
-                                'current_index': int(i),
-                                'n_train': int(self._n_train),
-                                'seq_len': int(self.seq_len),
-                                'pred_len': int(self.pred_len),
-                            }
-                        }
+                    # 不使用遮蔽策略
                     # Normalize query if FAISS with IP metric is used
                     if hasattr(self, '_per_period_retrievers') and self.retrieval_backend == 'faiss' and self.faiss_metric == 'ip':
                         q_norm = float(np.linalg.norm(q)) + 1e-12
                         q_use = (q / q_norm).astype(np.float32)
                     else:
                         q_use = q.astype(np.float32)
-                    cands = self._per_period_retrievers[out_i].retrieve(q_use, top_k=self.topm, filters=filters)
+                    cands = self._per_period_retrievers[out_i].retrieve(q_use, top_k=self.topm, filters=None)
                     if len(cands) == 0:
                         continue
                     # 统一使用 raw+kind 生成 softmax 权重

@@ -90,11 +90,11 @@ if __name__ == '__main__':
     parser.add_argument('--enc_in', type=int, default=7, help='encoder input size')
     parser.add_argument('--dec_in', type=int, default=7, help='decoder input size')
     parser.add_argument('--c_out', type=int, default=7, help='output size')
-    parser.add_argument('--d_model', type=int, default=512, help='dimension of model')
-    parser.add_argument('--n_heads', type=int, default=8, help='num of heads')
+    parser.add_argument('--d_model', type=int, default=16, help='dimension of model')
+    parser.add_argument('--n_heads', type=int, default=2, help='num of heads')
     parser.add_argument('--e_layers', type=int, default=2, help='num of encoder layers')
     parser.add_argument('--d_layers', type=int, default=1, help='num of decoder layers')
-    parser.add_argument('--d_ff', type=int, default=2048, help='dimension of fcn')
+    parser.add_argument('--d_ff', type=int, default=32, help='dimension of fcn')
     parser.add_argument('--moving_avg', type=int, default=25, help='window size of moving average')
     parser.add_argument('--factor', type=int, default=1, help='attn factor')
     parser.add_argument('--distil', action='store_false',
@@ -174,6 +174,11 @@ if __name__ == '__main__':
     parser.add_argument('--freeze_phaseformer', type=int, default=1, help='freeze PhaseFormer weights in PhaseFormerRA')
 
     # ============================
+    # SimpleRA / SimpleLinear compatibility
+    # ============================
+    parser.add_argument('--simplelinear_ckpt', type=str, default='', help='path to a trained SimpleLinear checkpoint to initialize SimpleRA encoder/decoder')
+
+    # ============================
     # TimeRAF options
     # ============================
     parser.add_argument('--grad_to_reranker', type=int, default=1, help='1: main loss updates reranker via alpha; 0: block')
@@ -231,6 +236,14 @@ if __name__ == '__main__':
                         help='verify selected physical GPU ordinal is valid; use --no-strict_physical_device to disable')
     parser.add_argument('--use_multi_gpu', action='store_true', help='use multiple gpus', default=False)
     parser.add_argument('--devices', type=str, default='0,1,2,3', help='device ids of multile gpus')
+
+    # ============================
+    # TimeBase / LatentMeanRA specific
+    # ============================
+    parser.add_argument('--period_len', type=int, default=24, help='TimeBase period length (P)')
+    parser.add_argument('--basis_num', type=int, default=8, help='TimeBase basis count (B), H=P*B')
+    parser.add_argument('--hidden_dim', type=int, default=192, help='LatentMeanRA backbone hidden dim H (must equal P*B)')
+    parser.add_argument('--ckpt_path', type=str, default='', help='Path to backbone checkpoint for LatentMeanRA')
 
     # ============================
     # De-stationary projector params and evaluation options
@@ -401,5 +414,5 @@ if __name__ == '__main__':
 
         exp = Exp(args)  # set experiments
         print('>>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'.format(setting))
-        exp.test(setting, test=1)
+        exp.test(setting, test=0)
         torch.cuda.empty_cache()

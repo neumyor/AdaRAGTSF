@@ -1,7 +1,13 @@
 """
 TimeRAF: Retrieval → Rerank → Prompt-like Fusion on top of a frozen PhaseFormer backbone.
 
-Training updates only: twin-tower reranker MLPs and fusion MLP.
+This version implements per-variable retrieval:
+- Build a separate training vector library per variable (channel).
+- Build one retriever (index) per variable.
+- Precompute Top-K per split and per variable; retrieval_dict stores tensors with a variable dimension.
+- Forward uses per-variable Top-K, reranks and fuses prompts independently per variable, then decodes jointly.
+
+Training updates only: twin-tower reranker MLPs and fusion MLP (shared across variables).
 Forward returns (y_hat, aux_loss) in train mode when y_true is provided; otherwise returns y_hat.
 """
 
@@ -18,8 +24,6 @@ from tqdm import tqdm
 from models import PhaseFormer as PhaseFormerMod
 from features.vectorizers.timeraf_vectorizer import TimeRAFVectorizer
 from retrieval.process import MemoryRetrieval, FaissRetrieval
-from retrieval.process.wrappers import MaskedRetrieval
-from retrieval.masking import SlidingWindowMaskPolicy
 
 # Module-level logger
 logging.basicConfig(level=logging.INFO)
@@ -86,54 +90,46 @@ class Model(nn.Module):
         self.faiss_metric = str(getattr(configs, 'faiss_metric', 'l2')).lower()
 
         # 统一遮蔽：仅在训练阶段应用滑动窗口自遮蔽（通过 context 控制）
+        # Per-variable retrieval backends (one per variable)
+        self.retrievers = []
         if self.retrieval_backend == 'faiss':
-            # FAISS backend: choose index type and metric; prefer 'ip' when emulating cosine (with L2-normalized vectors)
-            params = {
+            # Deferred construction per variable in prepare_dataset (needs metric and params)
+            self._faiss_params = {
                 'index': self.faiss_index,
                 'nlist': self.faiss_nlist,
                 'nprobe': self.faiss_nprobe,
                 'pq_m': self.faiss_pq_m,
                 'pq_bits': self.faiss_pq_bits,
             }
-            base = FaissRetrieval(params=params)
-            base.metric = 'ip' if self.faiss_metric == 'ip' else 'l2'
-            self.retriever = MaskedRetrieval(
-                base=base,
-                policy=SlidingWindowMaskPolicy(),
-            )
         else:
-            # In-memory backend: cosine similarity with client-side masking
-            self.retriever = MaskedRetrieval(
-                base=MemoryRetrieval(metric='cosine', engine='numpy'),
-                policy=SlidingWindowMaskPolicy(),
-            )
+            # Per-variable in-memory backends will be created in prepare_dataset
+            self._faiss_params = None
 
         # Dimensions for towers and fusion
-        # PhaseFormer exposes period_len (token count L) and latent_dim D per channel; we form:
-        #   h_tokens = L, h_dim = C*D, flat_dim = L*C*D
+        # PhaseFormer exposes period_len (token count L) and latent_dim D per channel.
         self.period_len = self.phaseformer.period_len
         self.latent_dim = self.phaseformer.latent_dim
         self.h_tokens = self.period_len  # n = L (tokens per period length)
-        self.h_dim = self.enc_in * self.latent_dim  # d per token after concat over channels
-        # Flattened sequence-feature dimension used for retrieval/rerank
-        self.flat_dim = self.h_tokens * self.h_dim
+        # New per-variable dims
+        self.var_h_dim = self.latent_dim            # d_var = D
+        self.var_flat_dim = self.h_tokens * self.var_h_dim  # L*D
 
         # Reranker twin towers (shared weights by default)
         # Two MLP towers project flattened query/candidate vectors to a shared space; dot-product yields scores.
         tower_hidden = [256, 256]  # default 3-layer incl. output
         self.share_towers = bool(getattr(configs, 'share_towers', True))
         if self.share_towers:
-            self.tower = MLP(self.flat_dim, tower_hidden, 256, dropout=float(getattr(configs, 'tower_dropout', 0.0)))
+            self.tower = MLP(self.var_flat_dim, tower_hidden, 256, dropout=float(getattr(configs, 'tower_dropout', 0.0)))
             self.tower_q = self.tower
             self.tower_c = self.tower
         else:
-            self.tower_q = MLP(self.flat_dim, tower_hidden, 256, dropout=float(getattr(configs, 'tower_dropout', 0.0)))
-            self.tower_c = MLP(self.flat_dim, tower_hidden, 256, dropout=float(getattr(configs, 'tower_dropout', 0.0)))
+            self.tower_q = MLP(self.var_flat_dim, tower_hidden, 256, dropout=float(getattr(configs, 'tower_dropout', 0.0)))
+            self.tower_c = MLP(self.var_flat_dim, tower_hidden, 256, dropout=float(getattr(configs, 'tower_dropout', 0.0)))
 
-        # Fusion MLP: maps concat(flatten(x̃), flatten(c_i)) to flattened prompt of shape (n*d)
-        # The fusion network produces a prompt that is added to the query latent tokens and then decoded by PhaseFormer.
-        fusion_hidden = int(getattr(configs, 'fusion_hidden', min(4096, max(1024, self.flat_dim // 2))))
-        self.fusion_mlp = MLP(self.flat_dim * 2, [fusion_hidden], self.flat_dim, dropout=float(getattr(configs, 'fusion_dropout', 0.0)))
+        # Fusion MLP (per-variable): maps concat(flatten(x̃_var), flatten(c_i_var)) -> flattened prompt (L*D)
+        # The prompt is added to the variable's latent tokens and then decoded jointly.
+        fusion_hidden = int(getattr(configs, 'fusion_hidden', min(4096, max(1024, self.var_flat_dim // 2))))
+        self.fusion_mlp = MLP(self.var_flat_dim * 2, [fusion_hidden], self.var_flat_dim, dropout=float(getattr(configs, 'fusion_dropout', 0.0)))
         
         # Cache directory and signature helpers
         self._cache_dir = os.path.join('./cache', 'timeraf')
@@ -149,6 +145,8 @@ class Model(nn.Module):
         self.retrieval_dict: Dict[str, torch.Tensor] = {}
         # Batched vectorization to cap memory usage
         self.encode_batch_size = int(getattr(configs, 'encode_batch_size', 256))
+        # Precomputed train-corpus time windows (earliest_time, latest_time) per sample
+        self._train_corpus_time_pairs: Optional[List[Tuple[object, object]]] = None
 
     # ---- Helpers to use backbone predictor ----
     @torch.no_grad()
@@ -198,12 +196,12 @@ class Model(nn.Module):
     # ---- KB preparation ----
     @torch.no_grad()
     def prepare_dataset(self, train_data, valid_data, test_data):
-        # Build cache signature consistent with RAFT-style caching
+        # Build cache signature consistent with RAFT-style caching (add per-variable tag)
         sig = (
             f"tr{len(train_data)}_va{len(valid_data)}_te{len(test_data)}_"
             f"sl{self.seq_len}_pl{self.pred_len}_c{self.enc_in}_"
             f"topk{self.topk}_backend{getattr(self, 'retrieval_backend', 'memory')}_"
-            f"metric{getattr(self, 'faiss_metric', 'l2')}_pf{self._ckpt_tag}"
+            f"metric{getattr(self, 'faiss_metric', 'l2')}_pf{self._ckpt_tag}_pervar1"
         )
         f_train = os.path.join(self._cache_dir, f"{sig}_train.pt")
         f_valid = os.path.join(self._cache_dir, f"{sig}_valid.pt")
@@ -228,104 +226,150 @@ class Model(nn.Module):
             except Exception:
                 pass
 
-        # 1) Encode train corpus (batched) and build single retrieval index
+        # 1) Encode train corpus (batched) and build per-variable retrieval indices
         Ntr = len(train_data)
         if Ntr == 0:
             raise ValueError("No training data provided")
-        parts: List[np.ndarray] = []
+        C = int(self.enc_in)
         bs = max(1, int(self.encode_batch_size))
-        for s in tqdm(range(0, Ntr, bs), desc="TimeRAF: 编码训练集"):
+        # Prepare per-variable libraries: list of arrays [ (Ntr, L*D) ]
+        V_tr_list = [np.zeros((Ntr, self.var_flat_dim), dtype=np.float32) for _ in range(C)]
+        for s in tqdm(range(0, Ntr, bs), desc="TimeRAF: 编码训练集(按变量)"):
             e = min(Ntr, s + bs)
             xs = []
             for i in range(s, e):
                 _, seq_x, _, _, _ = train_data[i]
                 xs.append(np.asarray(seq_x))
-            batch = np.stack(xs, axis=0)  # (b,S,C)
-            v = self.vectorizer.encode(batch).astype(np.float32)  # (b, flat_dim)
-            parts.append(v)
-        V_tr = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+            batch_np = np.stack(xs, axis=0)  # (b,S,C)
+            # Compute Z (b,C,L,D)
+            with torch.no_grad():
+                x_t = torch.tensor(batch_np, dtype=torch.float32, device=torch.device('cpu'))
+                Z_b, _ = self._forward_phaseformer_to_Z(x_t)
+                Z_b = Z_b.cpu()  # (b,C,L,D)
+            bsz = Z_b.shape[0]
+            L = Z_b.shape[2]
+            D = Z_b.shape[3]
+            for bi in range(bsz):
+                gi = s + bi
+                for c in range(C):
+                    z_cl = Z_b[bi, c]  # (L,D)
+                    V_tr_list[c][gi, :] = z_cl.contiguous().view(L * D).numpy().astype(np.float32)
 
-        logger.info(f"TimeRAF: 构建训练集向量库完成，向量库大小为 {V_tr.shape[0]}, 向量维度为 {V_tr.shape[1]}")
+        logger.info(
+            f"TimeRAF: 构建训练集向量库完成（按变量），C={C}, N={Ntr}, 维度={self.var_flat_dim}"
+        )
 
-        # Normalize for FAISS-IP (cosine-like)
-        if self.retrieval_backend == 'faiss' and getattr(self, 'faiss_metric', 'l2') == 'ip':
-            norms = np.linalg.norm(V_tr, axis=1, keepdims=True) + 1e-12
-            V_tr_use = V_tr / norms
-        else:
-            V_tr_use = V_tr
+        # Normalize for FAISS-IP (cosine-like) per variable and build indices
+        self.retrievers = []
+        for c in tqdm(range(C), desc="TimeRAF: 构建训练集向量库(按变量)"):
+            V_tr_c = V_tr_list[c]
+            if self.retrieval_backend == 'faiss' and getattr(self, 'faiss_metric', 'l2') == 'ip':
+                norms = np.linalg.norm(V_tr_c, axis=1, keepdims=True) + 1e-12
+                V_tr_use_c = V_tr_c / norms
+            else:
+                V_tr_use_c = V_tr_c
 
-        # Build index
-        self.retriever.build_index(V_tr_use, meta=None)
+            if self.retrieval_backend == 'faiss':
+                base = FaissRetrieval(params=self._faiss_params)
+                base.metric = 'ip' if self.faiss_metric == 'ip' else 'l2'
+                retr = base
+            else:
+                retr = MemoryRetrieval(metric='cosine', engine='numpy')
+            retr.build_index(V_tr_use_c, meta=None)
+            self.retrievers.append(retr)
 
-        # 2) Precompute Top-K per split: both indices (K,N) and vectors (K,N,D)
+        # Precompute train-corpus time windows for exclusion filtering
+        self._train_corpus_time_pairs = []
+        def timefeature_to_tuple(x):
+            return tuple(np.asarray(x).tolist())
+        for i in range(Ntr):
+            _, _, _, seq_x_mark_i, seq_y_mark_i = train_data[i]
+            earliest_time_i = timefeature_to_tuple(seq_x_mark_i[0])
+            latest_time_i = timefeature_to_tuple(seq_y_mark_i[-1])
+            self._train_corpus_time_pairs.append((earliest_time_i, latest_time_i))
+
+        # 2) Precompute Top-K per split and per variable
         def _precompute_topk(ds, split: str):
             N = len(ds)
+            C_local = int(self.enc_in)
 
             if N == 0:
-                idx_t = torch.zeros((self.topk, 0), dtype=torch.long)
-                vec_t = torch.zeros((self.topk, 0, V_tr_use.shape[1]), dtype=torch.float32)
+                idx_t = torch.zeros((C_local, self.topk, 0), dtype=torch.long)
+                vec_t = torch.zeros((C_local, self.topk, 0, self.var_flat_dim), dtype=torch.float32)
                 return {'idx': idx_t, 'vec': vec_t}
 
-            X_list = []
-            for i in range(N):
-                _, seq_x, _, _, _ = ds[i]
-                X_list.append(np.asarray(seq_x))
-
-            X = np.stack(X_list, axis=0)  # (N,S,C)
-            V_q = self.vectorizer.encode(X).astype(np.float32)  # (N,flat_dim)
-
-            if self.retrieval_backend == 'faiss' and getattr(self, 'faiss_metric', 'l2') == 'ip':
-                q_norms = np.linalg.norm(V_q, axis=1, keepdims=True) + 1e-12
-                V_q = V_q / q_norms
-
-            I = np.zeros((self.topk, N), dtype=np.int64)
-            V = np.zeros((self.topk, N, V_tr_use.shape[1]), dtype=np.float32)
             context_base = {
                 'n_train': int(Ntr),
                 'seq_len': int(self.seq_len),
                 'pred_len': int(self.pred_len),
             }
 
-            for i in tqdm(range(N), desc=f"TimeRAF: 预计算{split}检索(分周期)"):
-                filters = None
-                if split == 'train':
-                    filters = {'context': {**context_base, 'current_index': int(i)}}
+            I = np.zeros((C_local, self.topk, N), dtype=np.int64)
+            V = np.zeros((C_local, self.topk, N, self.var_flat_dim), dtype=np.float32)
 
-                q = V_q[i]
-                cands = self.retriever.retrieve(q, top_k=self.topk, filters=filters)
-                idxs = []
-                vecs = []
+            for i in tqdm(range(N), desc=f"TimeRAF: 预计算{split}检索(按变量)"):
+                _, seq_x, _, seq_x_mark_q, seq_y_mark_q = ds[i]
+                x_np = np.asarray(seq_x)[None, ...]  # (1,S,C)
+                with torch.no_grad():
+                    x_t = torch.tensor(x_np, dtype=torch.float32, device=torch.device('cpu'))
+                    Z_i, _ = self._forward_phaseformer_to_Z(x_t)  # (1,C,L,D)
+                    Z_i = Z_i.squeeze(0).cpu()  # (C,L,D)
+                L = Z_i.shape[1]
+                D = Z_i.shape[2]
 
-                for d in cands:
-                    idx_val = int(d.get('idx', -1))
-                    if idx_val < 0:
-                        logging.warning(f"TimeRAF: Invalid index value {idx_val} for candidate {d}")
-                        continue
+                # Build time-based exclusion list against train corpus
+                earliest_q = timefeature_to_tuple(seq_x_mark_q[0])
+                latest_q = timefeature_to_tuple(seq_y_mark_q[-1])
+                ex_list = [j for j, (s_j, e_j) in enumerate(self._train_corpus_time_pairs) if (s_j < latest_q) and (e_j > earliest_q)]
+                
+                for c in range(C_local):
+                    z_cl = Z_i[c]  # (L,D)
+                    q = z_cl.contiguous().view(L * D).numpy().astype(np.float32)
+                    # Normalize for FAISS-IP
+                    if self.retrieval_backend == 'faiss' and getattr(self, 'faiss_metric', 'l2') == 'ip':
+                        norm = np.linalg.norm(q) + 1e-12
+                        q = q / norm
 
-                    raw = d.get('raw', None)
-                    if isinstance(raw, (list, np.ndarray)):
-                        vecs.append(np.asarray(raw, dtype=np.float32))
+                    filters = None
+                    if split == 'train' or ex_list:
+                        filters = {'context': {**context_base, 'current_index': int(i)}} if split == 'train' else {}
+                        if ex_list:
+                            filters['exclude_indices'] = ex_list
+
+                    cands = self.retrievers[c].retrieve(q, top_k=self.topk, filters=filters)
+                    idxs = []
+                    vecs = []
+                    for d in cands:
+                        idx_val = int(d.get('idx', -1))
+                        if idx_val < 0:
+                            logging.warning(f"TimeRAF: Invalid index value {idx_val} for candidate {d}")
+                            continue
+                        raw = d.get('raw', None)
+                        if isinstance(raw, (list, np.ndarray)):
+                            vecs.append(np.asarray(raw, dtype=np.float32))
+                        else:
+                            raise ValueError(f"TimeRAF: Invalid raw vector for candidate {d}")
+                        idxs.append(idx_val)
+
+                    if len(idxs) == 0:
+                        fill_idx = 0
+                        I[c, :, i] = np.asarray([fill_idx] * self.topk, dtype=np.int64)
+                        V[c, :, i, :] = np.zeros((self.topk, self.var_flat_dim), dtype=np.float32)
+                    elif len(idxs) < self.topk:
+                        pad_idx = idxs[-1]
+                        pad_vec = vecs[-1]
+                        idxs = idxs + [pad_idx] * (self.topk - len(idxs))
+                        vecs = vecs + [pad_vec] * (self.topk - len(vecs))
+                        I[c, :, i] = np.asarray(idxs[: self.topk], dtype=np.int64)
+                        V[c, :, i, :] = np.asarray(vecs[: self.topk], dtype=np.float32)
                     else:
-                        raise ValueError(f"TimeRAF: Invalid raw vector for candidate {d}")
+                        I[c, :, i] = np.asarray(idxs[: self.topk], dtype=np.int64)
+                        V[c, :, i, :] = np.asarray(vecs[: self.topk], dtype=np.float32)
 
-                    idxs.append(idx_val)
-
-                if len(idxs) == 0:
-                    fill_idx = 0
-                    I[:, i] = np.asarray([fill_idx] * self.topk, dtype=np.int64)
-                    V[:, i, :] = np.zeros((self.topk, V_tr_use.shape[1]), dtype=np.float32)
-                elif len(idxs) < self.topk:
-                    pad_idx = idxs[-1]
-                    pad_vec = vecs[-1]
-                    idxs = idxs + [pad_idx] * (self.topk - len(idxs))
-                    vecs = vecs + [pad_vec] * (self.topk - len(vecs))
-                    I[:, i] = np.asarray(idxs[: self.topk], dtype=np.int64)
-                    V[:, i, :] = np.asarray(vecs[: self.topk], dtype=np.float32)
-                else:
-                    I[:, i] = np.asarray(idxs[: self.topk], dtype=np.int64)
-                    V[:, i, :] = np.asarray(vecs[: self.topk], dtype=np.float32)
-
-            return {'idx': torch.as_tensor(I, dtype=torch.long), 'vec': torch.as_tensor(V, dtype=torch.float32)}
+            return {
+                'idx': torch.as_tensor(I, dtype=torch.long),
+                'vec': torch.as_tensor(V, dtype=torch.float32),
+            }
 
         self.retrieval_dict['train'] = _precompute_topk(train_data, 'train')
         self.retrieval_dict['valid'] = _precompute_topk(valid_data, 'valid')
@@ -355,38 +399,16 @@ class Model(nn.Module):
         return scores
 
     def _fusion_prompt(self, h_q: torch.Tensor, h_c: torch.Tensor) -> torch.Tensor:
-        # h_q, h_c: (L, d)
-        z = torch.cat([h_q.reshape(-1), h_c.reshape(-1)], dim=0).unsqueeze(0)  # (1, 2*L*d)
-        p_flat = self.fusion_mlp(z)  # (1, L*d)
-        p = p_flat.view(self.h_tokens, self.h_dim)  # (L, d)
+        # h_q, h_c: (L, D) for a single variable
+        z = torch.cat([h_q.reshape(-1), h_c.reshape(-1)], dim=0).unsqueeze(0)  # (1, 2*L*D)
+        p_flat = self.fusion_mlp(z)  # (1, L*D)
+        p = p_flat.view(self.h_tokens, self.var_h_dim)  # (L, D)
         return p
-
-    def _maybe_augment(self, vc_t: torch.Tensor) -> torch.Tensor:
-        # Replace a fraction (rho) of candidate vectors with random vectors from the precomputed train pool
-        try:
-            if self.training and self.rho > 0.0 and isinstance(self.retrieval_dict.get('train', None), dict):
-                K_eff = int(vc_t.shape[0])
-                if K_eff <= 0:
-                    return vc_t
-                num_replace = int(max(0, round(self.rho * K_eff)))
-                if num_replace > 0:
-                    pool = self.retrieval_dict['train'].get('vec', None)  # (K_pool, N_pool, D) on CPU
-                    if isinstance(pool, torch.Tensor) and pool.dim() == 3 and pool.shape[2] == vc_t.shape[1]:
-                        K_pool, N_pool, _ = pool.shape
-                        replace_idx = torch.randperm(K_eff)[:num_replace]
-                        k_ids = torch.randint(low=0, high=K_pool, size=(num_replace,), dtype=torch.long)
-                        n_ids = torch.randint(low=0, high=N_pool, size=(num_replace,), dtype=torch.long)
-                        repl = pool[k_ids, n_ids, :]  # (num_replace, D), CPU
-                        vc_t[replace_idx] = repl.to(vc_t.device, dtype=vc_t.dtype, non_blocking=True)
-        except Exception:
-            # Best-effort augmentation; safely ignore failures
-            pass
-        return vc_t
 
     def forward(self, x_enc: torch.Tensor, index: torch.Tensor, mode: str = 'train', y_true: Optional[torch.Tensor] = None):
         # y_true is only used in training to supervise reranking via an auxiliary KL loss.
         # In validation/test (or when not provided), training-only paths are disabled.
-        assert self._prepared, "TimRAF is a RAF model, MUST call prepare_dataset() before forward()"
+        assert self._prepared, "TimeRAF is a RAF model, MUST call prepare_dataset() before forward()"
         device = x_enc.device
 
         B = x_enc.shape[0]
@@ -404,92 +426,99 @@ class Model(nn.Module):
 
         for b in range(B):
             Z_b = Z_batch[b]  # (C,L,D)
-            # Query tokens (L, C*D) and flattened vector (L*C*D) on device
-            h_q_tokens = Z_b.permute(1, 0, 2).contiguous().view(L, C * D)
-            q_flat = h_q_tokens.reshape(-1)
-
-            # Fetch precomputed top-K candidate vectors from retrieval_dict (aligned with dataset index)
-            rd_split = self.retrieval_dict.get(mode, None)
             idx_b = int(index[b])
-            vc_cpu = rd_split['vec'][:, idx_b, :]  # (K, D) on CPU
-            vc_t = vc_cpu.to(device, dtype=torch.float32, non_blocking=True)
 
-            # Optional augmentation: replace a fraction of candidates with random train vectors
-            if mode == 'train':
-                vc_t = self._maybe_augment(vc_t)
+            # Prepare per-variable tokens and flats
+            h_q_tokens_var = Z_b  # alias (C,L,D)
 
-            # If no candidates available, bypass fusion and decode directly
-            if vc_t is None or vc_t.numel() == 0 or vc_t.shape[0] == 0:
-                Z_in = Z_b.unsqueeze(0).to(device)
-                stats_one = (stats_batch[0][b:b+1], stats_batch[1][b:b+1]) if stats_batch is not None else None
-                y_hat_b = self._predict_from_Z(Z_in, stats_one)
-                y_hat_list.append(y_hat_b)
+            # Initialize containers for final fused tokens per variable
+            x_star_vars = []
+
+            # Optional independent predictions for KL (accumulate across variables)
+            indep_preds_all_vars = []
+            s_all_vars = []  # store raw scores per var for KL
+
+            for c in range(C):
+                h_q_c = h_q_tokens_var[c]  # (L,D)
+                q_flat_c = h_q_c.reshape(-1)  # (L*D,)
+
+                # Fetch precomputed top-K candidate vectors for this variable
+                rd_split = self.retrieval_dict.get(mode, None)
+                vc_cpu = rd_split['vec'][c, :, idx_b, :]  # (K, L*D) on CPU
+                vc_t = vc_cpu.to(device, dtype=torch.float32, non_blocking=True)
+
+                # If no candidates available for this variable, keep original tokens
+                if vc_t is None or vc_t.numel() == 0 or vc_t.shape[0] == 0:
+                    x_star_vars.append(h_q_c)
+                    if y_true is not None:
+                        indep_preds_all_vars.append(torch.zeros((0, self.pred_len, C), device=device))
+                        s_all_vars.append(torch.zeros((0,), device=device))
+                    continue
+
+                # For FAISS-IP mode, normalize candidate/query vectors to match retrieval space
+                vq_t = q_flat_c
+                if self.retrieval_backend == 'faiss' and getattr(self, 'faiss_metric') == 'ip':
+                    vc_t = vc_t / (vc_t.norm(p=2, dim=1, keepdim=True) + 1e-12)
+                    vq_t = vq_t / (vq_t.norm(p=2) + 1e-12)
+
+                # Reranker scores and weights (per variable)
+                s = self._reranker_scores(vq_t, vc_t)  # (K,)
+                alpha = torch.softmax(s / self.tau_s, dim=0)  # (K,)
+
+                if not self.grad_to_reranker:
+                    alpha = alpha.detach()
+
+                # Prompts per candidate (per variable)
+                K_eff = vc_t.shape[0]
+                z_batch = torch.cat([q_flat_c.unsqueeze(0).expand(K_eff, -1), vc_t], dim=1)  # (K, 2*L*D)
+                p_flat_batch = self.fusion_mlp(z_batch)  # (K, L*D)
+                prompts = p_flat_batch.view(K_eff, self.h_tokens, self.var_h_dim)  # (K, L, D)
+
+                # Optional independent predictions for KL: modify only this var, others unchanged
                 if y_true is not None:
-                    aux_losses.append(torch.tensor(0.0, device=device))
-                continue
+                    x_star_k_c = h_q_c.unsqueeze(0).expand(K_eff, -1, -1) + prompts  # (K, L, D)
+                    # Build Z_star_k with only var c changed
+                    Z_star_k = Z_b.unsqueeze(0).expand(K_eff, -1, -1, -1).clone()  # (K,C,L,D)
+                    Z_star_k[:, c, :, :] = x_star_k_c
+                    stats_one = None
+                    if stats_batch is not None:
+                        mu = stats_batch[0][b:b+1]
+                        sigma = stats_batch[1][b:b+1]
+                        mu_k = mu.expand(K_eff, -1, -1)
+                        sigma_k = sigma.expand(K_eff, -1, -1)
+                        stats_one = (mu_k, sigma_k)
+                    with torch.no_grad():
+                        y_hat_k_c = self._predict_from_Z(Z_star_k, stats_one)  # (K, pred_len, C)
+                    indep_preds_all_vars.append(y_hat_k_c)
+                    s_all_vars.append(s)
 
-            # For FAISS-IP mode, normalize candidate/query vectors to match retrieval (cosine-like) space
-            vq_t = q_flat
-            if self.retrieval_backend == 'faiss' and getattr(self, 'faiss_metric') == 'ip':
-                vc_t = vc_t / (vc_t.norm(p=2, dim=1, keepdim=True) + 1e-12)
-                vq_t = vq_t / (vq_t.norm(p=2) + 1e-12)
+                # Weighted fusion for this variable
+                x_star_c = h_q_c + (alpha.view(-1, 1, 1) * prompts).sum(dim=0)
+                x_star_vars.append(x_star_c)
 
-            # Reranker scores and weights
-            # Twin-tower dot-product scores with temperature scaling; optionally stop gradients from alpha
-            s = self._reranker_scores(vq_t, vc_t)  # (K,)
-            alpha = torch.softmax(s / self.tau_s, dim=0)  # (K,)
-
-            # Optional: block main-loss gradients from updating reranker via alpha
-            if not self.grad_to_reranker:
-                alpha = alpha.detach()
-
-            # Prompts per candidate (vectorized)
-            # For each candidate, condition fusion MLP on [q_flat || v_c_k] to produce a prompt p_k added to h_q_tokens
-            K_eff = vc_t.shape[0]
-            z_batch = torch.cat([q_flat.unsqueeze(0).expand(K_eff, -1), vc_t], dim=1)  # (K, 2*flat_dim)
-            p_flat_batch = self.fusion_mlp(z_batch)  # (K, flat_dim)
-            prompts = p_flat_batch.view(K_eff, self.h_tokens, self.h_dim)  # (K, L, d)
-
-            # Optional independent fusion predictions for training (batched)
-            indep_q = []
-            if y_true is not None:
-                # Teacher predictions per candidate are computed without gradients and used for KL guidance
-                x_star_k = h_q_tokens.unsqueeze(0).expand(K_eff, -1, -1) + prompts  # (K, L, d)
-                Z_star_k = x_star_k.view(K_eff, L, C, D).permute(0, 2, 1, 3).contiguous()  # (K,C,L,D)
-                stats_one = None
-                if stats_batch is not None:
-                    mu = stats_batch[0][b:b+1]
-                    sigma = stats_batch[1][b:b+1]
-                    mu_k = mu.expand(K_eff, -1, -1)
-                    sigma_k = sigma.expand(K_eff, -1, -1)
-                    stats_one = (mu_k, sigma_k)
-                with torch.no_grad():
-                    y_hat_k = self._predict_from_Z(Z_star_k, stats_one)  # (K, pred_len, C)
-                indep_q.append(y_hat_k)
-
-            # Weighted fusion over K prompts for the final prediction
-            x_star = h_q_tokens + (alpha.view(-1, 1, 1) * prompts).sum(dim=0)
-            Z_star = x_star.view(L, C, D).permute(1, 0, 2).contiguous().unsqueeze(0)
+            # Assemble fused Z across variables and decode
+            Z_star = torch.stack(x_star_vars, dim=0).unsqueeze(0)  # (1,C,L,D)
             y_hat_b = self._predict_from_Z(Z_star, (stats_batch[0][b:b+1], stats_batch[1][b:b+1]) if stats_batch is not None else None)
             y_hat_list.append(y_hat_b)
 
-            # Compute rerank KL loss (training-only): align reranker weights (Q) with
-            # a teacher distribution (P) derived from per-candidate MSE to y_true.
-            if y_true is not None and len(indep_q) > 0:
-                y_gt_b = y_true[b:b+1]  # (1, L_total, C) in caller; later sliced by trainer
-                preds = torch.cat(indep_q, dim=0)  # (K, pred_len, C)
-                y_gt = y_gt_b[:, -self.pred_len:, :].expand(preds.shape[0], -1, -1)
-                mse_each = F.mse_loss(preds, y_gt, reduction='none').mean(dim=(1, 2))  # (K,)
-                q_scores = -mse_each.detach()
-                P = torch.softmax(q_scores / self.tau_m, dim=0)
-                Q = torch.softmax(s / self.tau_s, dim=0)
-                eps = 1e-8
-                P = torch.clamp(P, eps, 1.0)
-                Q = torch.clamp(Q, eps, 1.0)
-                kl = torch.sum(P * (torch.log(P) - torch.log(Q)))
-                aux_losses.append(self.lambda_rerank * kl)
+            # Compute rerank KL loss per variable and sum
+            if y_true is not None and len(indep_preds_all_vars) > 0:
+                aux_kl = torch.tensor(0.0, device=device)
+                y_gt_b = y_true[b:b+1]
+                for preds_var, s_var in zip(indep_preds_all_vars, s_all_vars):
+                    if preds_var.numel() == 0 or s_var.numel() == 0:
+                        continue
+                    y_gt = y_gt_b[:, -self.pred_len:, :].expand(preds_var.shape[0], -1, -1)
+                    mse_each = F.mse_loss(preds_var, y_gt, reduction='none').mean(dim=(1, 2))  # (K,)
+                    q_scores = -mse_each.detach()
+                    P = torch.softmax(q_scores / self.tau_m, dim=0)
+                    Q = torch.softmax(s_var / self.tau_s, dim=0)
+                    eps = 1e-8
+                    P = torch.clamp(P, eps, 1.0)
+                    Q = torch.clamp(Q, eps, 1.0)
+                    aux_kl = aux_kl + torch.sum(P * (torch.log(P) - torch.log(Q)))
+                aux_losses.append(self.lambda_rerank * aux_kl)
             elif y_true is not None:
-                # Training but no independent predictions: add zero aux loss placeholder
                 aux_losses.append(torch.tensor(0.0, device=device))
 
         y_hat = torch.cat(y_hat_list, dim=0)  # (B, pred_len, C)

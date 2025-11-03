@@ -17,7 +17,7 @@ import sys
 
 logger = logging.getLogger(__name__)
 # Models that use retrieval/memory precomputation and custom forward signature
-RETRIEVAL_MODELS = {"RAFT", "Baseline", "BaselineNR", "PhaseFormerRA", "TimeRAF"}
+RETRIEVAL_MODELS = {"RAFT", "Baseline", "BaselineNR", "PhaseFormerRA", "TimeRAF", "SimpleRA", "LatentMeanRA", "FutureFusionRA"}
 
 warnings.filterwarnings('ignore')
 
@@ -303,7 +303,34 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 best_valid_loss = vali_loss
                 
         best_model_path = os.path.join(ckpt_dir, 'checkpoint.pth')
-        torch.save(best_model.state_dict(), best_model_path)
+        # Save checkpoint with metadata: model type and initialization args
+        def _serialize_value(v):
+            import numpy as _np
+            import torch as _torch
+            if isinstance(v, (int, float, str, bool)) or v is None:
+                return v
+            if isinstance(v, (list, tuple)):
+                return [ _serialize_value(x) for x in v ]
+            if isinstance(v, dict):
+                return { k: _serialize_value(val) for k, val in v.items() }
+            if isinstance(v, (_np.integer, _np.floating)):
+                return v.item()
+            if isinstance(v, _torch.device):
+                return str(v)
+            # Fallback to string for unsupported types
+            return str(v)
+
+        try:
+            args_dict = { k: _serialize_value(v) for k, v in vars(self.args).items() }
+        except Exception:
+            # Very defensive: if vars(self.args) fails, fall back to empty
+            args_dict = {}
+
+        torch.save({
+            'model_name': self.args.model,
+            'init_args': args_dict,
+            'state_dict': (best_model.module.state_dict() if isinstance(best_model, nn.DataParallel) else best_model.state_dict()),
+        }, best_model_path)
         # Note: we keep best_model in-memory for returning
 
         # Close tee
@@ -329,7 +356,13 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         if test:
             load_dir = ckpt_dir
             print('loading model from', load_dir)
-            self.model.load_state_dict(torch.load(os.path.join(load_dir, 'checkpoint.pth')))
+            loaded_obj = torch.load(os.path.join(load_dir, 'checkpoint.pth'), map_location=self.device)
+            if isinstance(loaded_obj, dict) and 'state_dict' in loaded_obj:
+                state_dict = loaded_obj['state_dict']
+            else:
+                # Backward compatibility with older checkpoints that saved raw state_dict
+                state_dict = loaded_obj
+            self.model.load_state_dict(state_dict)
 
         preds = []
         trues = []

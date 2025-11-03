@@ -12,8 +12,7 @@ import torch.nn as nn
 import numpy as np
 
 from features.vectorizers import NormalizedRawVectorizer
-from retrieval.process import MemoryRetrieval, MaskedRetrieval
-from retrieval.masking import SlidingWindowMaskPolicy
+from retrieval.process import MemoryRetrieval
 
 
 class _ResidualMLP(nn.Module):
@@ -70,10 +69,7 @@ class Model(nn.Module):
             per_channel=self.norm_per_channel,
             eps=self.norm_eps,
         )
-        self.retriever = MaskedRetrieval(
-            base=MemoryRetrieval(metric='l2', engine='numpy'),
-            policy=SlidingWindowMaskPolicy(),
-        )
+        self.retriever = MemoryRetrieval(metric='l2', engine='numpy')
 
         # cached topk targets per split (N,K,P,C)
         self.retrieval_topk_targets = {}
@@ -97,17 +93,7 @@ class Model(nn.Module):
 
         def topk_targets(query_x_np: np.ndarray, topk: int, split: str, i: int):
             q = self.vectorizer.encode_one(query_x_np)
-            filters = None
-            if split == 'train':
-                filters = {
-                    'context': {
-                        'current_index': int(i),
-                        'n_train': int(len(train_data)),
-                        'seq_len': int(self.seq_len),
-                        'pred_len': int(self.pred_len),
-                    }
-                }
-            cands = self.retriever.retrieve(q, top_k=topk, filters=filters)
+            cands = self.retriever.retrieve(q, top_k=topk, filters=None)
             if len(cands) == 0:
                 return torch.zeros((0, self.pred_len, self.channels), dtype=torch.float32)
             idxs = [d["idx"] for d in cands]

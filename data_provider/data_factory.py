@@ -44,8 +44,16 @@ def data_provider(args, flag):
     """
     # 根据数据集名称选择对应的数据集类
     Data = data_dict[args.data]
-    # 时间编码方式：0表示不使用时间特征，1表示使用时间特征
-    timeenc = 0 if args.embed != 'timeF' else 1
+    # 时间编码方式：
+    # 0: 离散日历字段（month/day/weekday/hour[/minute]），
+    # 1: 连续时间特征（timeF），
+    # 2: 原始日历字段（year/month/day/hour[/minute]），用于可视化或需要原始时间的场景
+    if getattr(args, 'embed', 'timeF') == 'timeF':
+        timeenc = 1
+    elif getattr(args, 'embed', '').lower() in ('raw', 'stamp', 'datetime'):
+        timeenc = 2
+    else:
+        timeenc = 0
 
     # 测试集不打乱顺序，训练集和验证集打乱顺序
     shuffle_flag = False if (flag == 'test' or flag == 'TEST') else True

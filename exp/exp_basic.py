@@ -4,8 +4,14 @@ from models import RAFT
 from models import Baseline
 from models import BaselineNR
 from models import PhaseFormer
+from models import SimpleLinear
 from models import PhaseFormerRA
 from models import TimeRAF
+from models import SimpleRA
+from models import FITS
+from models import LatentMeanRA
+from models import FutureFusionRA
+from models import TimeBase
 
 
 class Exp_Basic(object):
@@ -18,6 +24,12 @@ class Exp_Basic(object):
             'PhaseFormer': PhaseFormer,
             'PhaseFormerRA': PhaseFormerRA,
             'TimeRAF': TimeRAF,
+            'SimpleLinear': SimpleLinear,
+            'SimpleRA': SimpleRA,
+            'FITS': FITS,
+            'LatentMeanRA': LatentMeanRA,
+            'FutureFusionRA': FutureFusionRA,
+            'TimeBase': TimeBase,
         }
 
         self.device = self._acquire_device()

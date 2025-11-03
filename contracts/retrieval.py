@@ -20,9 +20,7 @@ class IRetrievalProcess(ABC):
             - seq_len: int                # encoder window length
             - pred_len: int               # prediction horizon
 
-    Note: Not all implementations are required to enforce filters internally.
-    For uniform masking across retrievers, use retrieval/process/wrappers.py
-    (MaskedRetrieval) which applies masking client-side via oversampling.
+    Note: Implementations may or may not enforce filters internally; masking wrapper has been removed.
     """
 
     @abstractmethod
