@@ -2,6 +2,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch
+from models.contract import EncoderDecoderModule
+
 
 
 def cal_orthogonal_loss(matrix):
@@ -12,7 +14,7 @@ def cal_orthogonal_loss(matrix):
     loss = torch.norm(off_diagonal, dim=(-2, -1)) 
     return loss.mean()
 
-class Model(nn.Module):
+class Model(EncoderDecoderModule):
     def __init__(self, configs):
         super(Model, self).__init__()
         # Core shapes (align with project convention)

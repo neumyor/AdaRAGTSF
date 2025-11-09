@@ -123,11 +123,6 @@ if __name__ == '__main__':
         '--n_period', type=int, default=3,
         help='Number of Periods'
     )
-    # Enable legacy retrieval branch in RAFT if desired
-    parser.add_argument(
-        '--use_legacy_retrieval', action=BooleanOptionalAction, default=False,
-        help='Use legacy RetrievalTool branch in RAFT (default: False)'
-    )
     parser.add_argument(
         '--topm', type=int, default=20,
         help='Number of Retrievals (legacy)'
@@ -143,6 +138,7 @@ if __name__ == '__main__':
     # ============================
     parser.add_argument('--retrieval_backend', type=str, default='default',
                         help='retrieval backend: [default|faiss|mse|cosine|torch]')
+    parser.add_argument('--normalize_embeddings', type=bool, default=False, help='whether retrieval on normalized vectors')
     parser.add_argument('--faiss_index', type=str, default='ivf_flat',
                         help='faiss index type: [flat|ivf_flat|ivf_pq]')
     parser.add_argument('--faiss_metric', type=str, default='l2',
@@ -151,13 +147,8 @@ if __name__ == '__main__':
     parser.add_argument('--faiss_nprobe', type=int, default=16, help='faiss IVF nprobe at query time')
     parser.add_argument('--faiss_pq_m', type=int, default=64, help='faiss PQ m (subquantizers)')
     parser.add_argument('--faiss_pq_bits', type=int, default=8, help='faiss PQ bits per code')
-    # Optional on-disk inverted lists for IVF indexes (saves RAM)
-    parser.add_argument('--faiss_ondisk', action=BooleanOptionalAction, default=False,
-                        help='use on-disk inverted lists for IVF indexes')
-    parser.add_argument('--faiss_ondisk_path', type=str, default='./cache/faiss_invlists_raft.dat',
-                        help='path to FAISS on-disk inverted lists file')
 
-    # Candidate weighting options (used by RAFT to convert raw distances/similarities via softmax)
+    # Candidate weighting options
     parser.add_argument('--candidate_weight_tau', type=float, default=0.1,
                         help='Temperature τ for candidate softmax weighting at model-level (e.g., RAFT)')
 
@@ -210,6 +201,20 @@ if __name__ == '__main__':
     parser.add_argument('--predictor_hidden', type=int, default=32, help='Hidden size of phase predictor MLP')
     parser.add_argument('--phase_num_routers', type=int, default=4, help='Number of routers used in routing attention')
     parser.add_argument('--phase_attn_heads', type=int, default=4, help='Number of attention heads in routing attention')
+
+    # FutureFusionRA options
+    parser.add_argument('--alpha', type=float, default=0.5,
+                        help='fusion weight: neighbors vs backbone prediction')
+    parser.add_argument('--gate_tau', type=float, default=1.0,
+                        help='temperature for gate supervision softmax over K')
+    parser.add_argument('--gate_loss_weight', type=float, default=0.5,
+                        help='weight for gate supervision auxiliary loss')
+    parser.add_argument('--kb_stride', type=int, default=4,
+                        help='stride for downsampling train corpus used for retrieval')
+    parser.add_argument('--gate_hidden_dim', type=int, default=128,
+                        help='hidden size of gate MLP')
+    parser.add_argument('--max_encode_batch', type=int, default=2048,
+                        help='max batch size per encode pass to limit peak memory')
 
     # ============================
     # Optimization / training loop
