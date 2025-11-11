@@ -16,8 +16,10 @@ import time
 import logging
 
 from retrieval.process import FaissRetrieval
+from retrieval.retrieval_builder import RetrievalBuilder
 from utils.tools import load_model_from_checkpoint
 from models.contract import EncoderDecoderModule
+import json
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -86,9 +88,10 @@ class Model(nn.Module):
         # Split-wise time pairs for convenience
         self._split_time_pairs: Dict[str, List[Tuple[Tuple, Tuple]]] = {}
 
-        # Cache control
-        self._cache_dir = os.path.join('./cache', 'retrieval')
+        # Cache control: allow override via configs
+        self._cache_dir = str(getattr(configs, 'retrieval_cache_dir', '') or os.path.join('./cache', 'retrieval'))
         os.makedirs(self._cache_dir, exist_ok=True)
+
         self._prepared: bool = False
 
 
@@ -183,233 +186,54 @@ class Model(nn.Module):
         Build kb_dict and retrieval_dict with FAISS-L2 per-variable indices.
 
         Constraints (as requested):
-        - No daily sampling; use the full training set as corpus.
         - FAISS metric is L2 only.
         - retrieval_dict stores only time indices (into TRAIN split), shape (C, N_split, K).
         - Exclude overlapping train windows via (earliest_time, latest_time) logic.
         - Build FAISS over encoder-encoded train series per variable; queries are encoded similarly.
         """
+        # Delegate dataset preparation and index building to RetrievalBuilder.
         if self._prepared:
             return
 
-        C = int(self.channels)
-        K = int(self.topk)
-        seq_len = int(self.seq_len)
-        pred_len = int(self.pred_len)
-
-        sig = (
-            f"tr{len(train_data)}_va{len(valid_data)}_te{len(test_data)}_"
-            f"sl{seq_len}_pl{pred_len}_c{C}_topk{K}_metricl2_hidden{self.hidden_dim}_stride{self.kb_stride}"
-            f"_normHz{1 if self.normalize_embeddings else 0}"
-        )
-        f_kb_tr = os.path.join(self._cache_dir, f"{sig}_kb_train.pt")
-        f_kb_va = os.path.join(self._cache_dir, f"{sig}_kb_valid.pt")
-        f_kb_te = os.path.join(self._cache_dir, f"{sig}_kb_test.pt")
-        f_rt_tr = os.path.join(self._cache_dir, f"{sig}_retr_train.pt")
-        f_rt_va = os.path.join(self._cache_dir, f"{sig}_retr_valid.pt")
-        f_rt_te = os.path.join(self._cache_dir, f"{sig}_retr_test.pt")
-
-        # Try load all caches
-        if all(os.path.exists(p) for p in [f_kb_tr, f_kb_va, f_kb_te, f_rt_tr, f_rt_va, f_rt_te]):
-            logger.info(f"[FutureFusionRA] Loading cached dataset from {f_kb_tr}, {f_kb_va}, {f_kb_te}, {f_rt_tr}, {f_rt_va}, {f_rt_te}")
-            self.kb_dict['train'] = torch.load(f_kb_tr, map_location='cpu')
-            self.kb_dict['valid'] = torch.load(f_kb_va, map_location='cpu')
-            self.kb_dict['test'] = torch.load(f_kb_te, map_location='cpu')
-            self.retrieval_dict['train'] = torch.load(f_rt_tr, map_location='cpu')
-            self.retrieval_dict['valid'] = torch.load(f_rt_va, map_location='cpu')
-            self.retrieval_dict['test'] = torch.load(f_rt_te, map_location='cpu')
-            # Rebuild split time pairs (optional; not required for forward)
-            self._split_time_pairs['train'] = self.kb_dict['train'].get('time_pairs', [])
-            self._split_time_pairs['valid'] = self.kb_dict['valid'].get('time_pairs', [])
-            self._split_time_pairs['test'] = self.kb_dict['test'].get('time_pairs', [])
-        else:
-            logger.info(f"[FutureFusionRA] No cached dataset found; rebuilding dataset caches...")
-
-        # 1) Build kb_dict (values and time_pairs per split)
-        def _collect_split(ds) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[Tuple[Tuple, Tuple]]]:
-            N = len(ds)
-            vals = torch.zeros((N, seq_len, C), dtype=torch.float32)
-            futs = torch.zeros((N, pred_len, C), dtype=torch.float32)
-            tf_list: List[np.ndarray] = []
-            tps: List[Tuple[Tuple, Tuple]] = []
-            for i in range(N):
-                _, seq_x, seq_y, seq_x_mark, seq_y_mark = ds[i]
-                vals[i, ...] = torch.as_tensor(np.asarray(seq_x, dtype=np.float32))
-                seq_y_np = np.asarray(seq_y, dtype=np.float32)
-                # Use last pred_len steps as the future target window
-                futs[i, ...] = torch.as_tensor(seq_y_np[-pred_len:, :], dtype=torch.float32)
-                # First-step time features summary
-                tf_first = np.asarray(seq_x_mark[0], dtype=np.float32)
-                tf_list.append(tf_first)
-                earliest = self._timefeature_to_tuple(seq_x_mark[0])
-                latest = self._timefeature_to_tuple(seq_y_mark[-1])
-                tps.append((earliest, latest))
-            tfs = torch.as_tensor(np.stack(tf_list, axis=0), dtype=torch.float32)
-            return vals, futs, tfs, tps
-
-        tr_vals, tr_futs, tr_tfs, tr_pairs = _collect_split(train_data)
-        va_vals, va_futs, va_tfs, va_pairs = _collect_split(valid_data)
-        te_vals, te_futs, te_tfs, te_pairs = _collect_split(test_data)
-
-        # Build downsampled training corpus by stride while keeping queries full-size
-        stride = max(1, int(self.kb_stride))
-        corpus_indices_np = np.arange(len(tr_vals))[::stride]
-        corpus_indices = torch.as_tensor(corpus_indices_np, dtype=torch.long)
-        tr_corpus_vals = tr_vals.index_select(0, corpus_indices)
-        tr_corpus_futs = tr_futs.index_select(0, corpus_indices)
-        tr_corpus_tfs = tr_tfs.index_select(0, corpus_indices)
-        tr_corpus_pairs = [tr_pairs[i] for i in corpus_indices_np.tolist()]
-
-        # Persist corpus as the train KB (used for retrieval and gathering)
-        self.kb_dict['train'] = {
-            'values': tr_corpus_vals,                     # corpus space
-            'futures': tr_corpus_futs,                    # corpus space
-            'corpus_time_summaries': tr_corpus_tfs,       # corpus space (for neighbors)
-            'time_summaries': tr_tfs,                     # full train (for current sample)
-            'time_pairs': tr_corpus_pairs,
-            'corpus_indices': corpus_indices_np,
-            'stride': stride,
+        # Build config for the RetrievalBuilder from current model settings
+        rb_config = {
+            'seq_len': int(self.seq_len),
+            'pred_len': int(self.pred_len),
+            'channels': int(self.channels),
+            'hidden_dim': int(self.hidden_dim),
+            'topk': int(self.topk),
+            'kb_stride': int(self.kb_stride),
+            'retriever_index_params': {'index': 'flat'},
+            'normalize_embeddings': bool(self.normalize_embeddings),
+            'normalize_eps': float(self.normalize_eps),
+            'max_encode_batch': int(self.max_encode_batch),
+            'device': getattr(self.model, 'device', None),
+            'cache_dir': self._cache_dir,
         }
-        self.kb_dict['valid'] = {'values': va_vals, 'futures': va_futs, 'time_summaries': va_tfs, 'time_pairs': va_pairs}
-        self.kb_dict['test'] = {'values': te_vals, 'futures': te_futs, 'time_summaries': te_tfs, 'time_pairs': te_pairs}
 
-        # For exclusion lists during retrieval, use the corpus time pairs for train
-        self._split_time_pairs = {'train': tr_corpus_pairs, 'valid': va_pairs, 'test': te_pairs}
+        logger.info("[FutureFusionRA] Using RetrievalBuilder to prepare dataset and build indices...")
+        rb = RetrievalBuilder(rb_config, model=self)
+        rb.build_if_needed(train_data, valid_data, test_data)
 
-        logger.info(f"[FutureFusionRA] Train Set Sampling Stride: {self.kb_dict['train']['stride']}")
-        logger.info(f"[FutureFusionRA] Train Corpus values: {self.kb_dict['train']['values'].shape}")
+        # Adopt built artifacts
+        self.kb_dict = rb.kb_dict or {}
+        self.retrieval_dict = rb.retrieval_dict or {}
+        self._split_time_pairs = rb._split_time_pairs or {}
+        # retrievers built for train split (per-channel)
+        self.retrievers = getattr(rb, 'retrievers', [])
 
         # Build gate MLP lazily (requires time feature dim)
+        tr_tfs = self.kb_dict.get('train', {}).get('time_summaries')
+        if tr_tfs is None:
+            raise RuntimeError('RetrievalBuilder did not populate train time_summaries')
         self.timefeat_dim = int(tr_tfs.shape[1])
         self._build_gate_mlp(self.timefeat_dim)
 
-        # 2) Build FAISS indices over encoder-encoded TRAIN series per variable
-        self.retrievers = []
-        # Build FAISS on the downsampled corpus only
-        tr_vals_in = tr_corpus_vals  # (N_corpus, L, C)
-        N = int(tr_vals_in.shape[0])
-        H = int(self.hidden_dim)
-        chunk = 64
-
-        # 为每个通道初始化增量索引（L2，flat）
-        tmp_retrievers: List[FaissRetrieval] = []
-        for _ in range(C):
-            retr = FaissRetrieval(params={'index': 'flat'})
-            retr.metric = 'l2'
-            retr.begin_index(dim=H, metric='l2', params={'index': 'flat'})
-            tmp_retrievers.append(retr)
-        
-        self.model = self.model.to('cuda')
-        with torch.no_grad():
-            # 分块编码一次，按通道增量加入索引
-            for s in tqdm(range(0, N, chunk), desc=f"FutureFusionRA: building FAISS indices, chunk={chunk}"):
-                e = min(N, s + chunk)
-                x_chunk = tr_vals_in[s:e, :, :]  # (bq, L, C) on CPU
-                x_chunk = x_chunk.to(self.model.device, non_blocking=True)
-                H_chunk = self.encode(x_chunk).detach().cpu().numpy().astype(np.float32) # (bq, C, H)
-                
-                # Optional z-score along H before adding to index
-                if self.normalize_embeddings:
-                    H_chunk = self._zscore_np(H_chunk, axis=2)
-
-                # 按通道增量加入索引，避免构建整块 E_all
-                for c in range(C):
-                    tmp_retrievers[c].add(H_chunk[:, c, :])
-
-            # 将临时索引赋给实例
-            self.retrievers = tmp_retrievers
-
-        # 3) Precompute Top-K using batched variant for speed
-        logger.info("[FutureFusionRA] starting batched precompute Top-K per split (store TRAIN time indices only)")
-        
-        start_time = time.time()
-        # Precompute: queries are full splits; neighbor indices refer to corpus space
-        self.retrieval_dict['train'] = self.precompute_topk_batched('train', tr_vals, tr_pairs, K=K, batch_queries=512)
-        self.retrieval_dict['valid'] = self.precompute_topk_batched('valid', va_vals, va_pairs, K=K, batch_queries=512)
-        self.retrieval_dict['test'] = self.precompute_topk_batched('test', te_vals, te_pairs, K=K, batch_queries=512)
-        logger.info(f"[FutureFusionRA] batched precompute done, total time: {time.time() - start_time:.2f} seconds")
-
-        # 4) Persist caches
-        torch.save(self.kb_dict['train'], f_kb_tr)
-        torch.save(self.kb_dict['valid'], f_kb_va)
-        torch.save(self.kb_dict['test'], f_kb_te)
-        torch.save(self.retrieval_dict['train'], f_rt_tr)
-        torch.save(self.retrieval_dict['valid'], f_rt_va)
-        torch.save(self.retrieval_dict['test'], f_rt_te)
+        logger.info(f"[FutureFusionRA] Train Set Sampling Stride: {self.kb_dict['train'].get('stride', 'unknown')}")
+        logger.info(f"[FutureFusionRA] Train Corpus values: {self.kb_dict['train']['values'].shape}")
 
         self._prepared = True
 
-    # -----------------------------
-    # Alternative precompute: batched queries + per-channel batch retrieval
-    # -----------------------------
-    @torch.no_grad()
-    def precompute_topk_batched(self,
-                                split: str,
-                                values: torch.Tensor,
-                                time_pairs: List[Tuple[Tuple, Tuple]],
-                                K: Optional[int] = None,
-                                batch_queries: Optional[int] = None) -> Dict[str, np.ndarray]:
-        """
-        Faster Top-K precompute via batched encoding and per-channel batch retrieval.
-
-        - values: (N, L, C) torch.FloatTensor (CPU)
-        - time_pairs: list of (earliest_tuple, latest_tuple) for this split
-        - K: top-k (default: self.topk)
-        - batch_queries: number of queries per chunk before retrieval (default: min(4096, N))
-
-        Returns: {'nn_time_idx': np.ndarray (C, N, K)}
-        """
-        C = int(self.channels)
-        K = int(self.topk) if K is None else int(K)
-        N = int(values.shape[0])
-        nn_idx = np.zeros((C, N, K), dtype=np.int32)
-
-        bq = int(batch_queries) if batch_queries is not None else min(512, max(1, N))
-
-        # Precompute exclusion lists for all queries
-        train_pairs = self._split_time_pairs['train']
-        excl_lists: List[List[int]] = []
-        for i in tqdm(range(N), desc=f"FutureFusionRA: precomputing exclusion lists in {split}"):
-            earliest_q, latest_q = time_pairs[i]
-            ex_list = [j for j, (s_j, e_j) in enumerate(train_pairs) if (s_j < latest_q) and (e_j > earliest_q)]
-            excl_lists.append(ex_list)
-
-        # Iterate by chunks
-        for s in tqdm(range(0, N, bq), desc=f"FutureFusionRA: precomputing Top-K neighbors in {split}, batch_queries={bq}"):
-            e = min(N, s + bq)
-            x_chunk = values[s:e, :, :]  # (Bq, L, C)
-            x_chunk_in = x_chunk
-
-            # Encode all variables at once -> (Bq, C, H)
-            Q = self.encode(x_chunk_in).cpu().numpy().astype(np.float32)
-
-            # Optional z-score along H before retrieval
-            if self.normalize_embeddings:
-                Q = self._zscore_np(Q, axis=2)
-
-            # Per-channel batch retrieval
-            for c in tqdm(range(C), desc=f"FutureFusionRA: precomputing Top-K neighbors in {split}, batch_queries={bq}, from {s} to {e}"):
-                Q_c = Q[:, c, :]  # (Bq, H)
-                # Build filters_list per query in chunk
-                filters_list: List[Optional[Dict]] = []
-                for i in range(s, e):
-                    ex_list = excl_lists[i]
-                    filters_list.append({'exclude_indices': ex_list} if ex_list else None)
-
-                results = self.retrievers[c].retrieve_batch(Q_c, top_k=K, filters_list=filters_list)
-                # Write back indices
-                for bi in range(e - s):
-                    cands = results[bi]
-                    if not cands:
-                        nn_idx[c, s + bi, :] = -1
-                    else:
-                        take = [int(d.get('idx', -1)) for d in cands[:K]]
-                        if len(take) < K:
-                            take.extend([-1] * (K - len(take)))
-                        nn_idx[c, s + bi, :] = np.asarray(take, dtype=np.int32)
-
-        logger.info(f"[FutureFusionRA] Batched precompute done for split='{split}'")
-        return {'nn_time_idx': nn_idx}
 
     # -----------------------------
     # Forward / forecast

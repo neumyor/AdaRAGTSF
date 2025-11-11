@@ -147,6 +147,8 @@ if __name__ == '__main__':
     parser.add_argument('--faiss_nprobe', type=int, default=16, help='faiss IVF nprobe at query time')
     parser.add_argument('--faiss_pq_m', type=int, default=64, help='faiss PQ m (subquantizers)')
     parser.add_argument('--faiss_pq_bits', type=int, default=8, help='faiss PQ bits per code')
+    parser.add_argument('--retrieval_cache_dir', type=str, default='./cache/retrieval',
+                        help='directory to store retrieval caches and indices')
 
     # Candidate weighting options
     parser.add_argument('--candidate_weight_tau', type=float, default=0.1,
