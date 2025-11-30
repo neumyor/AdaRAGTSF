@@ -12,6 +12,9 @@ from models import FITS
 from models import LatentMeanRA
 from models import FutureFusionRA
 from models import TimeBase
+from models import PatchMLP
+from models import CycleNet
+from models import ConcatRetrievalRA
 
 
 class Exp_Basic(object):
@@ -30,6 +33,9 @@ class Exp_Basic(object):
             'LatentMeanRA': LatentMeanRA,
             'FutureFusionRA': FutureFusionRA,
             'TimeBase': TimeBase,
+            'PatchMLP': PatchMLP,
+            'CycleNet': CycleNet,
+            'ConcatRetrievalRA': ConcatRetrievalRA,
         }
 
         self.device = self._acquire_device()

@@ -1,21 +1,5 @@
 """
-RAFT模型训练和测试的主入口脚本
-
-该脚本提供了RAFT模型的完整训练和测试流程，支持：
-- 命令行参数配置
-- 随机种子设置以确保实验可重复性
-- 模型训练和测试的完整流程
-- 多次实验运行支持
-
-使用方法：
-    python run.py --data ETTh1 --seq_len 96 --pred_len 96
-
-主要参数：
-    --data: 数据集名称
-    --seq_len: 输入序列长度
-    --pred_len: 预测序列长度
-    --n_period: 周期数量
-    --topk: Top-K检索数量
+该脚本提供了检索增强模型的完整训练和测试流程
 """
 
 import argparse
@@ -26,9 +10,418 @@ from exp.exp_long_term_forecasting import Exp_Long_Term_Forecast
 from utils.print_args import print_args
 import random
 import numpy as np
+from datetime import datetime
 
-if __name__ == '__main__':
-    # 设置随机种子以确保实验的可重复性
+
+def _auto_pick_gpu(default: int = 0) -> int:
+    """Heuristically pick the least loaded GPU using nvidia-smi; fallback to default."""
+    try:
+        import subprocess
+
+        query = (
+            subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=index,memory.used,memory.total,utilization.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                stderr=subprocess.DEVNULL,
+            )
+            .decode()
+            .strip()
+            .split("\n")
+        )
+        stats = []
+        for line in query:
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 4:
+                continue
+            idx, mem_used, mem_total, util = (
+                int(parts[0]),
+                float(parts[1]),
+                float(parts[2]),
+                float(parts[3]),
+            )
+            load = 0.7 * (mem_used / max(mem_total, 1.0)) + 0.3 * (util / 100.0)
+            stats.append((load, idx))
+        if not stats:
+            return default
+        stats.sort(key=lambda x: x[0])
+        return stats[0][1]
+    except Exception:
+        return default
+
+
+def _configure_device(args):
+    """Resolve torch device based on CLI flags/environment and update args in-place."""
+    if args.use_gpu and torch.cuda.is_available():
+        if args.gpu is None:
+            if getattr(args, "gpu_auto", False):
+                args.gpu = _auto_pick_gpu(0)
+            else:
+                env_gpu = os.environ.get("GPU_ID")
+                if env_gpu is not None and env_gpu.strip() != "":
+                    try:
+                        args.gpu = int(env_gpu)
+                    except Exception:
+                        raise SystemExit(f"Invalid GPU_ID env var: {env_gpu}")
+                else:
+                    raise SystemExit(
+                        "--no-gpu_auto provided but no --gpu given (and GPU_ID env not set)"
+                    )
+
+        if getattr(args, "use_multi_gpu", False):
+            primary = str(args.devices).split(",")[0]
+            args.device = f"cuda:{primary}"
+        else:
+            args.device = f"cuda:{args.gpu}"
+        print(f"CUDA available: True, selected device: {args.device}")
+    else:
+        args.device = "cpu"
+        print("CUDA available: False or disabled, selected device: cpu")
+
+    if args.use_gpu and getattr(args, "use_multi_gpu", False):
+        args.devices = args.devices.replace(" ", "")
+        device_ids = args.devices.split(",")
+        args.device_ids = [int(id_) for id_ in device_ids]
+        if args.gpu is None:
+            args.gpu = args.device_ids[0]
+
+    return args.device
+
+
+# --- Model-specific option registration -------------------------------------------------------
+def _add_model_specific_arguments(parser):
+    """Attach model-specific CLI args and consistent prefixed aliases."""
+
+    def register_group(title, prefix, specs):
+        group = parser.add_argument_group(f"{title} options")
+        for spec in specs:
+            option_strings = [f"--{spec['name']}"]
+            if prefix and not spec.get("skip_prefix", False):
+                prefixed = f"{prefix}_{spec['name']}"
+                if not spec["name"].startswith(f"{prefix}_"):
+                    option_strings.append(f"--{prefixed}")
+            kwargs = dict(spec["kwargs"])
+            dest = spec.get("dest", spec["name"])
+            if "dest" not in kwargs:
+                kwargs["dest"] = dest
+            group.add_argument(*option_strings, **kwargs)
+
+    register_group(
+        "PatchMLP",
+        "patchmlp",
+        [
+            dict(
+                name="patch_len",
+                kwargs=dict(
+                    type=int,
+                    nargs="+",
+                    default=[48, 24, 12, 6],
+                    help="Patch lengths list for hierarchical embedding (PatchMLP)",
+                ),
+            ),
+            dict(
+                name="decomp_kernel",
+                kwargs=dict(
+                    type=int,
+                    default=13,
+                    help="Kernel size for moving average decomposition (PatchMLP)",
+                ),
+            ),
+            dict(
+                name="use_revin",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=True,
+                    help="Use RevIN normalization (models supporting it); --no-use_revin to disable",
+                ),
+            ),
+            dict(
+                name="revin_affine",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=False,
+                    help="RevIN affine scaling (if supported)",
+                ),
+            ),
+            dict(
+                name="revin_eps",
+                kwargs=dict(
+                    type=float,
+                    default=1e-5,
+                    help="RevIN epsilon for numerical stability",
+                ),
+            ),
+        ],
+    )
+
+    register_group(
+        "CycleNet",
+        "cyclenet",
+        [
+            dict(
+                name="cycle",
+                kwargs=dict(
+                    type=int, default=168, help="Cycle length (period) for CycleNet"
+                ),
+            ),
+            dict(
+                name="model_type",
+                kwargs=dict(
+                    type=str,
+                    default="mlp",
+                    help="CycleNet internal regressor type: [linear|mlp]",
+                ),
+            ),
+        ],
+    )
+
+    register_group(
+        "BaselineNR",
+        "baselinenr",
+        [
+            dict(
+                name="norm_eps",
+                kwargs=dict(
+                    type=float, default=1e-6, help="Epsilon for normalization std clamp"
+                ),
+            ),
+            dict(
+                name="norm_per_channel",
+                kwargs=dict(
+                    type=int, default=1, help="1: per-channel zscore, 0: overall"
+                ),
+            ),
+        ],
+    )
+
+    register_group(
+        "PhaseFormerRA",
+        "phaseformer",
+        [
+            dict(
+                name="phaseformer_ckpt",
+                kwargs=dict(
+                    type=str,
+                    default="/home/niuyiming/RAFT/checkpoints/long_term_forecast_temp_PhaseFormer_ETTh1_ftM_sl96_ll48_pl96_dm512_nh8_el2_dl1_df2048_expand2_dc4_fc1_ebtimeF_dtTrue_test_0/checkpoint.pth",
+                    help="Path to trained PhaseFormer checkpoint",
+                ),
+            ),
+            dict(
+                name="freeze_phaseformer",
+                kwargs=dict(
+                    type=int,
+                    default=1,
+                    help="Freeze PhaseFormer weights in PhaseFormerRA",
+                ),
+            ),
+        ],
+    )
+
+    register_group(
+        "SimpleRA compatibility",
+        "simplera",
+        [
+            dict(
+                name="simplelinear_ckpt",
+                kwargs=dict(
+                    type=str,
+                    default="",
+                    help="Path to a trained SimpleLinear checkpoint to initialize SimpleRA encoder/decoder",
+                ),
+            ),
+        ],
+    )
+
+    register_group(
+        "TimeRAF",
+        "timeraf",
+        [
+            dict(
+                name="grad_to_reranker",
+                kwargs=dict(
+                    type=int,
+                    default=1,
+                    help="1: main loss updates reranker via alpha; 0: block",
+                ),
+            ),
+            dict(
+                name="rho",
+                kwargs=dict(
+                    type=float,
+                    default=0.2,
+                    help="Candidate augmentation probability for TimeRAF (0.0 disables)",
+                ),
+            ),
+            dict(
+                name="tau_m",
+                kwargs=dict(
+                    type=float,
+                    default=1.0,
+                    help="Teacher softmax temperature for TimeRAF rerank KL",
+                ),
+            ),
+            dict(
+                name="tau_s",
+                kwargs=dict(
+                    type=float,
+                    default=1.0,
+                    help="Reranker softmax temperature for TimeRAF scores",
+                ),
+            ),
+            dict(
+                name="lambda_rerank",
+                kwargs=dict(
+                    type=float,
+                    default=0.5,
+                    help="Weight of rerank KL auxiliary loss in TimeRAF",
+                ),
+            ),
+            dict(
+                name="share_towers",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=True,
+                    help="Share twin-tower MLP weights in TimeRAF reranker (default: True)",
+                ),
+            ),
+            dict(
+                name="tower_dropout",
+                kwargs=dict(
+                    type=float,
+                    default=0.0,
+                    help="Dropout rate for TimeRAF reranker towers",
+                ),
+            ),
+            dict(
+                name="fusion_hidden",
+                kwargs=dict(
+                    type=int,
+                    default=1024,
+                    help="Hidden size of TimeRAF fusion MLP (set explicitly to avoid None)",
+                ),
+            ),
+            dict(
+                name="fusion_dropout",
+                kwargs=dict(
+                    type=float, default=0.0, help="Dropout rate for TimeRAF fusion MLP"
+                ),
+            ),
+        ],
+    )
+
+    register_group(
+        "PhaseFormer hyperparameters",
+        "phaseformer",
+        [
+            dict(
+                name="latent_dim",
+                kwargs=dict(
+                    type=int, default=128, help="PhaseFormer latent dimension D"
+                ),
+            ),
+            dict(
+                name="phase_layers",
+                kwargs=dict(
+                    type=int, default=1, help="Number of cross-phase routing layers"
+                ),
+            ),
+            dict(
+                name="phase_encoder_hidden",
+                kwargs=dict(
+                    type=int, default=16, help="Hidden size of phase encoder MLP"
+                ),
+            ),
+            dict(
+                name="predictor_hidden",
+                kwargs=dict(
+                    type=int, default=32, help="Hidden size of phase predictor MLP"
+                ),
+            ),
+            dict(
+                name="phase_num_routers",
+                kwargs=dict(
+                    type=int,
+                    default=4,
+                    help="Number of routers used in routing attention",
+                ),
+            ),
+            dict(
+                name="phase_attn_heads",
+                kwargs=dict(
+                    type=int,
+                    default=4,
+                    help="Number of attention heads in routing attention",
+                ),
+            ),
+            dict(
+                name="period_len",
+                kwargs=dict(
+                    type=int,
+                    default=24,
+                    help="Base period length (hours) for PhaseFormer",
+                ),
+            ),
+        ],
+    )
+
+    register_group(
+        "FutureFusionRA",
+        "futurefusionra",
+        [
+            dict(
+                name="alpha",
+                kwargs=dict(
+                    type=float,
+                    default=0.5,
+                    help="Fusion weight: neighbors vs backbone prediction",
+                ),
+            ),
+            dict(
+                name="gate_tau",
+                kwargs=dict(
+                    type=float,
+                    default=1.0,
+                    help="Temperature for gate supervision softmax over K",
+                ),
+            ),
+            dict(
+                name="gate_loss_weight",
+                kwargs=dict(
+                    type=float,
+                    default=0.5,
+                    help="Weight for gate supervision auxiliary loss",
+                ),
+            ),
+            dict(
+                name="kb_stride",
+                kwargs=dict(
+                    type=int,
+                    default=4,
+                    help="Stride for downsampling train corpus used for retrieval",
+                ),
+            ),
+            dict(
+                name="gate_hidden_dim",
+                kwargs=dict(type=int, default=128, help="Hidden size of gate MLP"),
+            ),
+            dict(
+                name="max_encode_batch",
+                kwargs=dict(
+                    type=int,
+                    default=2048,
+                    help="Max batch size per encode pass to limit peak memory",
+                ),
+            ),
+        ],
+    )
+
+    return parser
+
+
+if __name__ == "__main__":
+    # --- Seed all RNGs for reproducibility ---
     fix_seed = 0
     random.seed(fix_seed)
     np.random.seed(fix_seed)
@@ -36,340 +429,363 @@ if __name__ == '__main__':
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-    # 创建命令行参数解析器
-    parser = argparse.ArgumentParser(description='RAFT: Retrieval-Augmented Forecasting of Time-series')
-
-    # ============================
-    # Basic experiment config
-    # ============================
-    parser.add_argument('--task_name', type=str, default='long_term_forecast',
-                        help='task name, we currently support only long_term_forecast, options:[long_term_forecast]')
-    parser.add_argument('--is_training', type=int, default=1, help='status')
-    parser.add_argument('--model_id', type=str, default='temp', help='model id')
-    parser.add_argument('--model', type=str, default='RAFT',
-                        help='model name, options: [RAFT, Baseline, BaselineNR, PhaseFormer, PhaseFormerRA, TimeRAF]')
-
-    # ============================
-    # Data paths and dataset config
-    # ============================
-    parser.add_argument('--data', type=str, required=True, default='ETTh1', help='dataset type')
-    parser.add_argument('--root_path', type=str, default='./data/ETT/', help='root path of the data file')
-    parser.add_argument('--data_path', type=str, default='ETTh1.csv', help='data file')
-    parser.add_argument('--features', type=str, default='M',
-                        help='forecasting task, options:[M, S, MS]; M:multivariate predict multivariate, S:univariate predict univariate, MS:multivariate predict univariate')
-    parser.add_argument('--target', type=str, default='OT', help='target feature in S or MS task')
-    parser.add_argument('--freq', type=str, default='h',
-                        help='freq for time features encoding, options:[s:secondly, t:minutely, h:hourly, d:daily, b:business days, w:weekly, m:monthly], you can also use more detailed freq like 15min or 3h')
-    parser.add_argument('--log_root', type=str, default='./logs', help='root directory for experiment logs and checkpoints')
-    parser.add_argument('--log_dir', type=str, default='', help='explicit experiment directory under which log.txt and checkpoints/ reside')
-
-    # ============================
-    # Forecasting window config
-    # ============================
-    parser.add_argument('--seq_len', type=int, default=96, help='input sequence length')
-    parser.add_argument('--label_len', type=int, default=48, help='start token length')
-    parser.add_argument('--pred_len', type=int, default=96, help='prediction sequence length')
-    parser.add_argument('--seasonal_patterns', type=str, default='Monthly', help='subset for M4')
-    parser.add_argument('--inverse', action='store_true', help='inverse output data', default=False)
-
-    # ============================
-    # Task-specific (imputation / anomaly)
-    # ============================
-    parser.add_argument('--mask_rate', type=float, default=0.25, help='mask ratio')
-
-    # anomaly detection task
-    parser.add_argument('--anomaly_ratio', type=float, default=0.25, help='prior anomaly ratio (%)')
-
-    # ============================
-    # Model architecture (common transformer-like params; not all models use all)
-    # ============================
-    parser.add_argument('--expand', type=int, default=2, help='expansion factor for Mamba')
-    parser.add_argument('--d_conv', type=int, default=4, help='conv kernel size for Mamba')
-    parser.add_argument('--top_k', type=int, default=5, help='for TimesBlock')
-    parser.add_argument('--num_kernels', type=int, default=6, help='for Inception')
-    parser.add_argument('--enc_in', type=int, default=7, help='encoder input size')
-    parser.add_argument('--dec_in', type=int, default=7, help='decoder input size')
-    parser.add_argument('--c_out', type=int, default=7, help='output size')
-    parser.add_argument('--d_model', type=int, default=16, help='dimension of model')
-    parser.add_argument('--n_heads', type=int, default=2, help='num of heads')
-    parser.add_argument('--e_layers', type=int, default=2, help='num of encoder layers')
-    parser.add_argument('--d_layers', type=int, default=1, help='num of decoder layers')
-    parser.add_argument('--d_ff', type=int, default=32, help='dimension of fcn')
-    parser.add_argument('--moving_avg', type=int, default=25, help='window size of moving average')
-    parser.add_argument('--factor', type=int, default=1, help='attn factor')
-    parser.add_argument('--distil', action='store_false',
-                        help='whether to use distilling in encoder, using this argument means not using distilling',
-                        default=True)
-    parser.add_argument('--dropout', type=float, default=0.1, help='dropout')
-    parser.add_argument('--embed', type=str, default='timeF',
-                        help='time features encoding, options:[timeF, fixed, learned]')
-    parser.add_argument('--activation', type=str, default='gelu', help='activation')
-    parser.add_argument('--channel_independence', type=int, default=1,
-                        help='0: channel dependence 1: channel independence for FreTS model')
-    parser.add_argument('--decomp_method', type=str, default='moving_avg',
-                        help='method of series decompsition, only support moving_avg or dft_decomp')
-    parser.add_argument('--use_norm', type=int, default=1, help='whether to use normalize; True 1 False 0')
-    parser.add_argument('--down_sampling_layers', type=int, default=0, help='num of down sampling layers')
-    parser.add_argument('--down_sampling_window', type=int, default=1, help='down sampling window size')
-    parser.add_argument('--down_sampling_method', type=str, default=None,
-                        help='down sampling method, only support avg, max, conv')
-    parser.add_argument('--seg_len', type=int, default=48,
-                        help='the length of segmen-wise iteration of SegRNN')
-    parser.add_argument(
-        '--output_attention', action='store_true',
-        help='whether to output attention in ecoder'
-    )
-    parser.add_argument(
-        '--n_period', type=int, default=3,
-        help='Number of Periods'
-    )
-    parser.add_argument(
-        '--topm', type=int, default=20,
-        help='Number of Retrievals (legacy)'
-    )
-    # For TimeRAF and other components that expect `topk` explicitly
-    parser.add_argument(
-        '--topk', type=int, default=20,
-        help='Top-K for retrieval (used by TimeRAF)'
+    # --- CLI parser bootstrap ---
+    parser = argparse.ArgumentParser(
+        description="RAFT: Retrieval-Augmented Forecasting of Time-series"
     )
 
-    # ============================
-    # Retrieval backend options (shared by RAFT/PhaseFormerRA/TimeRAF etc.)
-    # ============================
-    parser.add_argument('--retrieval_backend', type=str, default='default',
-                        help='retrieval backend: [default|faiss|mse|cosine|torch]')
-    parser.add_argument('--normalize_embeddings', type=bool, default=False, help='whether retrieval on normalized vectors')
-    parser.add_argument('--faiss_index', type=str, default='ivf_flat',
-                        help='faiss index type: [flat|ivf_flat|ivf_pq]')
-    parser.add_argument('--faiss_metric', type=str, default='l2',
-                        help='faiss metric: [l2|ip] (ip with normalized vectors equals cosine)')
-    parser.add_argument('--faiss_nlist', type=int, default=4096, help='faiss IVF nlist')
-    parser.add_argument('--faiss_nprobe', type=int, default=16, help='faiss IVF nprobe at query time')
-    parser.add_argument('--faiss_pq_m', type=int, default=64, help='faiss PQ m (subquantizers)')
-    parser.add_argument('--faiss_pq_bits', type=int, default=8, help='faiss PQ bits per code')
-    parser.add_argument('--retrieval_cache_dir', type=str, default='./cache/retrieval',
-                        help='directory to store retrieval caches and indices')
+    # --- Basic experiment config ---
+    parser.add_argument(
+        "--task_name",
+        type=str,
+        default="long_term_forecast",
+        help="task name, we currently support only long_term_forecast, options:[long_term_forecast]",
+    )
+    parser.add_argument("--is_training", type=int, default=1, help="status")
+    parser.add_argument(
+        "--model_id",
+        type=str,
+        default=datetime.now().strftime("%H-%M-%S"),
+        help="model id (default to current h-m-s)",
+    )
+    parser.add_argument("--model", type=str, default="RAFT", help="model name")
+    parser.add_argument(
+        "--use_dtw", type=bool, default=False, help="Use DTW for test set evaluation"
+    )
 
-    # Candidate weighting options
-    parser.add_argument('--candidate_weight_tau', type=float, default=0.1,
-                        help='Temperature τ for candidate softmax weighting at model-level (e.g., RAFT)')
+    # --- Data paths and dataset config ---
+    parser.add_argument(
+        "--data", type=str, required=True, default="ETTh1", help="dataset type"
+    )
+    parser.add_argument(
+        "--root_path",
+        type=str,
+        default="./data/ETT/",
+        help="root path of the data file",
+    )
+    parser.add_argument("--data_path", type=str, default="ETTh1.csv", help="data file")
+    parser.add_argument(
+        "--features",
+        type=str,
+        default="M",
+        help="forecasting task, options:[M, S, MS]; M:multivariate predict multivariate, S:univariate predict univariate, MS:multivariate predict univariate",
+    )
+    parser.add_argument(
+        "--target", type=str, default="OT", help="target feature in S or MS task"
+    )
+    parser.add_argument(
+        "--freq",
+        type=str,
+        default="h",
+        help="freq for time features encoding, options:[s:secondly, t:minutely, h:hourly, d:daily, b:business days, w:weekly, m:monthly], you can also use more detailed freq like 15min or 3h",
+    )
+    parser.add_argument(
+        "--log_root",
+        type=str,
+        default="./logs",
+        help="root directory for experiment logs and checkpoints",
+    )
+    parser.add_argument(
+        "--log_dir",
+        type=str,
+        default="",
+        help="explicit experiment directory under which log.txt and checkpoints/ reside",
+    )
 
-    # ============================
-    # BaselineNR normalization options
-    # ============================
-    parser.add_argument('--norm_eps', type=float, default=1e-6, help='epsilon for normalization std clamp')
-    parser.add_argument('--norm_per_channel', type=int, default=1, help='1: per-channel zscore, 0: overall')
+    # --- Forecasting window config ---
+    parser.add_argument("--seq_len", type=int, default=96, help="input sequence length")
+    parser.add_argument("--label_len", type=int, default=48, help="start token length")
+    parser.add_argument(
+        "--pred_len", type=int, default=96, help="prediction sequence length"
+    )
+    parser.add_argument(
+        "--seasonal_patterns", type=str, default="Monthly", help="subset for M4"
+    )
+    parser.add_argument(
+        "--inverse", action="store_true", help="inverse output data", default=False
+    )
 
-    # ============================
-    # PhaseFormerRA options
-    # ============================
-    parser.add_argument('--phaseformer_ckpt', type=str, default='/home/niuyiming/RAFT/checkpoints/long_term_forecast_temp_PhaseFormer_ETTh1_ftM_sl96_ll48_pl96_dm512_nh8_el2_dl1_df2048_expand2_dc4_fc1_ebtimeF_dtTrue_test_0/checkpoint.pth', help='path to trained PhaseFormer checkpoint')
-    parser.add_argument('--freeze_phaseformer', type=int, default=1, help='freeze PhaseFormer weights in PhaseFormerRA')
+    # --- Task-specific (imputation / anomaly) ---
+    parser.add_argument("--mask_rate", type=float, default=0.25, help="mask ratio")
+    parser.add_argument(
+        "--anomaly_ratio", type=float, default=0.25, help="prior anomaly ratio (%)"
+    )
 
-    # ============================
-    # SimpleRA / SimpleLinear compatibility
-    # ============================
-    parser.add_argument('--simplelinear_ckpt', type=str, default='', help='path to a trained SimpleLinear checkpoint to initialize SimpleRA encoder/decoder')
+    # --- Model architecture (not all models use all) ---
+    parser.add_argument(
+        "--expand", type=int, default=2, help="expansion factor for Mamba"
+    )
+    parser.add_argument(
+        "--d_conv", type=int, default=4, help="conv kernel size for Mamba"
+    )
+    parser.add_argument("--num_kernels", type=int, default=6, help="for Inception")
+    parser.add_argument("--enc_in", type=int, default=7, help="encoder input size")
+    parser.add_argument("--dec_in", type=int, default=7, help="decoder input size")
+    parser.add_argument("--c_out", type=int, default=7, help="output size")
+    parser.add_argument("--d_model", type=int, default=16, help="dimension of model")
+    parser.add_argument("--n_heads", type=int, default=2, help="num of heads")
+    parser.add_argument("--e_layers", type=int, default=2, help="num of encoder layers")
+    parser.add_argument("--d_layers", type=int, default=1, help="num of decoder layers")
+    parser.add_argument("--d_ff", type=int, default=32, help="dimension of fcn")
+    parser.add_argument("--factor", type=int, default=1, help="attn factor")
+    parser.add_argument("--dropout", type=float, default=0.1, help="dropout")
+    parser.add_argument(
+        "--embed",
+        type=str,
+        default="timeF",
+        help="time features encoding, options:[timeF, fixed, learned]",
+    )
+    parser.add_argument("--activation", type=str, default="gelu", help="activation")
+    parser.add_argument(
+        "--use_norm",
+        type=int,
+        default=1,
+        help="whether to use normalize; True 1 False 0",
+    )
+    parser.add_argument(
+        "--output_attention",
+        action="store_true",
+        help="whether to output attention in ecoder",
+    )
+    parser.add_argument("--n_period", type=int, default=3, help="Number of Periods")
 
-    # ============================
-    # TimeRAF options
-    # ============================
-    parser.add_argument('--grad_to_reranker', type=int, default=1, help='1: main loss updates reranker via alpha; 0: block')
-    parser.add_argument('--rho', type=float, default=0.2,
-                        help='Candidate augmentation probability for TimeRAF (0.0 disables)')
-    parser.add_argument('--tau_m', type=float, default=1.0,
-                        help='Teacher softmax temperature for TimeRAF rerank KL')
-    parser.add_argument('--tau_s', type=float, default=1.0,
-                        help='Reranker softmax temperature for TimeRAF scores')
-    parser.add_argument('--lambda_rerank', type=float, default=0.5,
-                        help='Weight of rerank KL auxiliary loss in TimeRAF')
-    parser.add_argument('--share_towers', action=BooleanOptionalAction, default=True,
-                        help='Share twin-tower MLP weights in TimeRAF reranker (default: True)')
-    parser.add_argument('--tower_dropout', type=float, default=0.0,
-                        help='Dropout rate for TimeRAF reranker towers')
-    # For fusion_hidden, choose a robust default that matches TimeRAF internal min/max heuristic for our config.
-    # For Weather defaults (period_len≈24, enc_in=21, latent_dim=4), flat_dim≈2016, fusion_hidden≈1024.
-    parser.add_argument('--fusion_hidden', type=int, default=1024,
-                        help='Hidden size of TimeRAF fusion MLP (set explicitly to avoid None)')
-    parser.add_argument('--fusion_dropout', type=float, default=0.0,
-                        help='Dropout rate for TimeRAF fusion MLP')
+    # --- Retrieval backend options (shared by RAFT/PhaseFormerRA/TimeRAF etc.) ---
+    parser.add_argument(
+        "--topk", type=int, default=5, help="number of retrieved neighbors (K)"
+    )
+    parser.add_argument(
+        "--retrieval_backend",
+        type=str,
+        default="default",
+        help="retrieval backend: [default|faiss|mse|cosine|torch]",
+    )
+    parser.add_argument(
+        "--normalize_embeddings",
+        type=bool,
+        default=False,
+        help="whether retrieval on normalized vectors",
+    )
+    parser.add_argument(
+        "--faiss_index",
+        type=str,
+        default="ivf_flat",
+        help="faiss index type: [flat|ivf_flat|ivf_pq]",
+    )
+    parser.add_argument(
+        "--faiss_metric",
+        type=str,
+        default="l2",
+        help="faiss metric: [l2|ip] (ip with normalized vectors equals cosine)",
+    )
+    parser.add_argument("--faiss_nlist", type=int, default=4096, help="faiss IVF nlist")
+    parser.add_argument(
+        "--faiss_nprobe", type=int, default=16, help="faiss IVF nprobe at query time"
+    )
+    parser.add_argument(
+        "--faiss_pq_m", type=int, default=64, help="faiss PQ m (subquantizers)"
+    )
+    parser.add_argument(
+        "--faiss_pq_bits", type=int, default=8, help="faiss PQ bits per code"
+    )
+    parser.add_argument(
+        "--retrieval_cache_dir",
+        type=str,
+        default="./cache/retrieval",
+        help="directory to store retrieval caches and indices",
+    )
+    parser.add_argument(
+        "--concat_norm_mode",
+        type=str,
+        default="none",
+        help="Normalization on concatenated inputs for ConcatRetrievalRA: ['none', 'local_revin', 'global_revin']",
+    )
 
-    # ============================
-    # PhaseFormer hyperparameters (shared by PhaseFormer/PhaseFormerRA/TimeRAF)
-    # ============================
-    parser.add_argument('--latent_dim', type=int, default=128, help='PhaseFormer latent dimension D')
-    parser.add_argument('--phase_layers', type=int, default=1, help='Number of cross-phase routing layers')
-    parser.add_argument('--phase_encoder_hidden', type=int, default=16, help='Hidden size of phase encoder MLP')
-    parser.add_argument('--predictor_hidden', type=int, default=32, help='Hidden size of phase predictor MLP')
-    parser.add_argument('--phase_num_routers', type=int, default=4, help='Number of routers used in routing attention')
-    parser.add_argument('--phase_attn_heads', type=int, default=4, help='Number of attention heads in routing attention')
+    # --- Candidate weighting options ---
+    parser.add_argument(
+        "--candidate_weight_tau",
+        type=float,
+        default=0.1,
+        help="Temperature τ for candidate softmax weighting at model-level (e.g., RAFT)",
+    )
 
-    # FutureFusionRA options
-    parser.add_argument('--alpha', type=float, default=0.5,
-                        help='fusion weight: neighbors vs backbone prediction')
-    parser.add_argument('--gate_tau', type=float, default=1.0,
-                        help='temperature for gate supervision softmax over K')
-    parser.add_argument('--gate_loss_weight', type=float, default=0.5,
-                        help='weight for gate supervision auxiliary loss')
-    parser.add_argument('--kb_stride', type=int, default=4,
-                        help='stride for downsampling train corpus used for retrieval')
-    parser.add_argument('--gate_hidden_dim', type=int, default=128,
-                        help='hidden size of gate MLP')
-    parser.add_argument('--max_encode_batch', type=int, default=2048,
-                        help='max batch size per encode pass to limit peak memory')
+    # --- Optimization / training loop ---
+    parser.add_argument(
+        "--num_workers", type=int, default=10, help="data loader num workers"
+    )
+    parser.add_argument("--itr", type=int, default=1, help="experiments times")
+    parser.add_argument("--train_epochs", type=int, default=10, help="train epochs")
+    parser.add_argument(
+        "--batch_size", type=int, default=32, help="batch size of train input data"
+    )
+    parser.add_argument(
+        "--patience", type=int, default=10, help="early stopping patience"
+    )
+    parser.add_argument(
+        "--learning_rate", type=float, default=0.001, help="optimizer learning rate"
+    )
+    parser.add_argument("--des", type=str, default="test", help="exp description")
+    parser.add_argument("--loss", type=str, default="MSE", help="loss function")
+    parser.add_argument(
+        "--lradj", type=str, default="none", help="adjust learning rate"
+    )
+    parser.add_argument(
+        "--use_amp",
+        action="store_true",
+        help="use automatic mixed precision training",
+        default=False,
+    )
+    parser.add_argument(
+        "--eval_checkpoint",
+        type=str,
+        default="",
+        help="Path to checkpoint for evaluation-only runs (requires --is_training 0)",
+    )
 
-    # ============================
-    # Optimization / training loop
-    # ============================
-    parser.add_argument('--num_workers', type=int, default=10, help='data loader num workers')
-    parser.add_argument('--itr', type=int, default=1, help='experiments times')
-    parser.add_argument('--train_epochs', type=int, default=10, help='train epochs')
-    parser.add_argument('--batch_size', type=int, default=32, help='batch size of train input data')
-    parser.add_argument('--patience', type=int, default=10, help='early stopping patience')
-    parser.add_argument('--learning_rate', type=float, default=0.001, help='optimizer learning rate')
-    parser.add_argument('--des', type=str, default='test', help='exp description')
-    parser.add_argument('--loss', type=str, default='MSE', help='loss function')
-    parser.add_argument('--lradj', type=str, default='none', help='adjust learning rate')
-    parser.add_argument('--use_amp', action='store_true', help='use automatic mixed precision training', default=False)
+    # --- GPU / device selection ---
+    parser.add_argument("--use_gpu", type=bool, default=True, help="use gpu")
+    parser.add_argument(
+        "--gpu",
+        type=int,
+        default=None,
+        help="gpu id to use; overrides auto if provided",
+    )
+    parser.add_argument(
+        "--gpu_auto",
+        action=BooleanOptionalAction,
+        default=True,
+        help="auto-pick least busy GPU; use --no-gpu_auto to disable",
+    )
+    parser.add_argument(
+        "--strict_physical_device",
+        action=BooleanOptionalAction,
+        default=False,
+        help="verify selected physical GPU ordinal is valid; use --no-strict_physical_device to disable",
+    )
+    parser.add_argument(
+        "--use_multi_gpu", action="store_true", help="use multiple gpus", default=False
+    )
+    parser.add_argument(
+        "--devices", type=str, default="0,1,2,3", help="device ids of multile gpus"
+    )
 
-    # ============================
-    # GPU / device selection
-    # ============================
-    parser.add_argument('--use_gpu', type=bool, default=True, help='use gpu')
-    parser.add_argument('--gpu', type=int, default=None, help='gpu id to use; overrides auto if provided')
-    parser.add_argument('--gpu_auto', action=BooleanOptionalAction, default=True,
-                        help='auto-pick least busy GPU; use --no-gpu_auto to disable')
-    parser.add_argument('--strict_physical_device', action=BooleanOptionalAction, default=False,
-                        help='verify selected physical GPU ordinal is valid; use --no-strict_physical_device to disable')
-    parser.add_argument('--use_multi_gpu', action='store_true', help='use multiple gpus', default=False)
-    parser.add_argument('--devices', type=str, default='0,1,2,3', help='device ids of multile gpus')
+    # --- Data augmentation ---
+    parser.add_argument(
+        "--augmentation_ratio", type=int, default=0, help="How many times to augment"
+    )
+    parser.add_argument("--seed", type=int, default=0, help="Randomization seed")
+    parser.add_argument(
+        "--jitter",
+        default=False,
+        action="store_true",
+        help="Jitter preset augmentation",
+    )
+    parser.add_argument(
+        "--scaling",
+        default=False,
+        action="store_true",
+        help="Scaling preset augmentation",
+    )
+    parser.add_argument(
+        "--permutation",
+        default=False,
+        action="store_true",
+        help="Equal Length Permutation preset augmentation",
+    )
+    parser.add_argument(
+        "--randompermutation",
+        default=False,
+        action="store_true",
+        help="Random Length Permutation preset augmentation",
+    )
+    parser.add_argument(
+        "--magwarp",
+        default=False,
+        action="store_true",
+        help="Magnitude warp preset augmentation",
+    )
+    parser.add_argument(
+        "--timewarp",
+        default=False,
+        action="store_true",
+        help="Time warp preset augmentation",
+    )
+    parser.add_argument(
+        "--windowslice",
+        default=False,
+        action="store_true",
+        help="Window slice preset augmentation",
+    )
+    parser.add_argument(
+        "--windowwarp",
+        default=False,
+        action="store_true",
+        help="Window warp preset augmentation",
+    )
+    parser.add_argument(
+        "--rotation",
+        default=False,
+        action="store_true",
+        help="Rotation preset augmentation",
+    )
+    parser.add_argument(
+        "--spawner",
+        default=False,
+        action="store_true",
+        help="SPAWNER preset augmentation",
+    )
+    parser.add_argument(
+        "--dtwwarp",
+        default=False,
+        action="store_true",
+        help="DTW warp preset augmentation",
+    )
+    parser.add_argument(
+        "--shapedtwwarp",
+        default=False,
+        action="store_true",
+        help="Shape DTW warp preset augmentation",
+    )
+    parser.add_argument(
+        "--wdba",
+        default=False,
+        action="store_true",
+        help="Weighted DBA preset augmentation",
+    )
+    parser.add_argument(
+        "--discdtw",
+        default=False,
+        action="store_true",
+        help="Discrimitive DTW warp preset augmentation",
+    )
+    parser.add_argument(
+        "--discsdtw",
+        default=False,
+        action="store_true",
+        help="Discrimitive shapeDTW warp preset augmentation",
+    )
+    parser.add_argument("--extra_tag", type=str, default="", help="Anything extra")
 
-    # ============================
-    # TimeBase / LatentMeanRA specific
-    # ============================
-    parser.add_argument('--period_len', type=int, default=24, help='TimeBase period length (P)')
-    parser.add_argument('--basis_num', type=int, default=8, help='TimeBase basis count (B), H=P*B')
-    parser.add_argument('--hidden_dim', type=int, default=192, help='LatentMeanRA backbone hidden dim H (must equal P*B)')
-    parser.add_argument('--ckpt_path', type=str, default='', help='Path to backbone checkpoint for LatentMeanRA')
-
-    # ============================
-    # De-stationary projector params and evaluation options
-    # ============================
-    parser.add_argument('--p_hidden_dims', type=int, nargs='+', default=[128, 128],
-                        help='hidden layer dimensions of projector (List)')
-    parser.add_argument('--p_hidden_layers', type=int, default=2, help='number of hidden layers in projector')
-
-    # metrics (dtw)
-    parser.add_argument('--use_dtw', type=bool, default=False, 
-                        help='the controller of using dtw metric (dtw is time consuming, not suggested unless necessary)')
-    
-    # ============================
-    # Data augmentation
-    # ============================
-    parser.add_argument('--augmentation_ratio', type=int, default=0, help="How many times to augment")
-    parser.add_argument('--seed', type=int, default=0, help="Randomization seed")
-    parser.add_argument('--jitter', default=False, action="store_true", help="Jitter preset augmentation")
-    parser.add_argument('--scaling', default=False, action="store_true", help="Scaling preset augmentation")
-    parser.add_argument('--permutation', default=False, action="store_true", help="Equal Length Permutation preset augmentation")
-    parser.add_argument('--randompermutation', default=False, action="store_true", help="Random Length Permutation preset augmentation")
-    parser.add_argument('--magwarp', default=False, action="store_true", help="Magnitude warp preset augmentation")
-    parser.add_argument('--timewarp', default=False, action="store_true", help="Time warp preset augmentation")
-    parser.add_argument('--windowslice', default=False, action="store_true", help="Window slice preset augmentation")
-    parser.add_argument('--windowwarp', default=False, action="store_true", help="Window warp preset augmentation")
-    parser.add_argument('--rotation', default=False, action="store_true", help="Rotation preset augmentation")
-    parser.add_argument('--spawner', default=False, action="store_true", help="SPAWNER preset augmentation")
-    parser.add_argument('--dtwwarp', default=False, action="store_true", help="DTW warp preset augmentation")
-    parser.add_argument('--shapedtwwarp', default=False, action="store_true", help="Shape DTW warp preset augmentation")
-    parser.add_argument('--wdba', default=False, action="store_true", help="Weighted DBA preset augmentation")
-    parser.add_argument('--discdtw', default=False, action="store_true", help="Discrimitive DTW warp preset augmentation")
-    parser.add_argument('--discsdtw', default=False, action="store_true", help="Discrimitive shapeDTW warp preset augmentation")
-    parser.add_argument('--extra_tag', type=str, default="", help="Anything extra")
+    # --- Model-specific options ---
+    _add_model_specific_arguments(parser)
 
     args = parser.parse_args()
-    # Unify top-K: prefer topk; keep topm for legacy scripts
-    try:
-        if hasattr(args, 'topk') and hasattr(args, 'topm'):
-            # If both provided, argparse cannot tell which user set; prefer topk value
-            # Ensure downstream configs always see topk
-            setattr(args, 'topk', args.topk if args.topk is not None else args.topm)
-            # Keep topm equal to topk for any legacy references
-            setattr(args, 'topm', args.topk)
-    except Exception:
-        pass
-    # args.use_gpu = True if torch.cuda.is_available() and args.use_gpu else False
-    args.use_gpu = True if torch.cuda.is_available() else False
 
-    # Centralized GPU selection
-    def _auto_pick_gpu(default: int = 0) -> int:
-        try:
-            import subprocess, json
-            query = subprocess.check_output([
-                'nvidia-smi',
-                '--query-gpu=index,memory.used,memory.total,utilization.gpu',
-                '--format=csv,noheader,nounits'
-            ], stderr=subprocess.DEVNULL).decode().strip().split('\n')
-            stats = []
-            for line in query:
-                parts = [p.strip() for p in line.split(',')]
-                if len(parts) < 4:
-                    continue
-                idx, mem_used, mem_total, util = int(parts[0]), float(parts[1]), float(parts[2]), float(parts[3])
-                load = 0.7 * (mem_used / max(mem_total, 1.0)) + 0.3 * (util / 100.0)
-                stats.append((load, idx))
-            if not stats:
-                return default
-            stats.sort(key=lambda x: x[0])
-            return stats[0][1]
-        except Exception:
-            return default
+    _configure_device(args)
 
-    # Centralized and authoritative device selection (single place)
-    if args.use_gpu and torch.cuda.is_available():
-        # Resolve gpu id
-        if args.gpu is None:
-            if getattr(args, 'gpu_auto', False):
-                args.gpu = _auto_pick_gpu(0)
-            else:
-                env_gpu = os.environ.get('GPU_ID')
-                if env_gpu is not None and env_gpu.strip() != '':
-                    try:
-                        args.gpu = int(env_gpu)
-                    except Exception:
-                        raise SystemExit(f"Invalid GPU_ID env var: {env_gpu}")
-                else:
-                    raise SystemExit("--no-gpu_auto provided but no --gpu given (and GPU_ID env not set)")
-        # Build the final device string (physical index), and attach to args
-        if getattr(args, 'use_multi_gpu', False):
-            primary = str(args.devices).split(',')[0]
-            args.device = f'cuda:{primary}'
-        else:
-            args.device = f'cuda:{args.gpu}'
-        print(f"CUDA available: True, selected device: {args.device}")
-    else:
-        args.device = 'cpu'
-        print("CUDA available: False or disabled, selected device: cpu")
-
-    if args.use_gpu and args.use_multi_gpu:
-        args.devices = args.devices.replace(' ', '')
-        device_ids = args.devices.split(',')
-        args.device_ids = [int(id_) for id_ in device_ids]
-        if args.gpu is None:
-            args.gpu = args.device_ids[0]
-
-    print('Args in experiment:')
+    print("Args in experiment:")
     print_args(args)
 
-    if args.task_name == 'long_term_forecast':
+    if args.task_name == "long_term_forecast":
         Exp = Exp_Long_Term_Forecast
     else:
-        # We support only long term forecasting.
-        assert(0)
+        # --- Only long-term forecasting is supported ---
+        assert 0
 
     if args.is_training:
         for ii in range(args.itr):
-            # setting record of experiments
-            exp = Exp(args)  # set experiments
-            setting = '{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_dt{}_{}_{}'.format(
+            # --- Configure experiment run ---
+            exp = Exp(args)
+            setting = "{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_{}_{}".format(
                 args.task_name,
                 args.model_id,
                 args.model,
@@ -387,18 +803,39 @@ if __name__ == '__main__':
                 args.d_conv,
                 args.factor,
                 args.embed,
-                args.distil,
-                args.des, ii)
+                args.des,
+                ii,
+            )
 
-            print('>>>>>>>start training : {}>>>>>>>>>>>>>>>>>>>>>>>>>>'.format(setting))
+            print(
+                ">>>>>>>start training : {}>>>>>>>>>>>>>>>>>>>>>>>>>>".format(setting)
+            )
             exp.train(setting)
 
-            print('>>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'.format(setting))
+            print(
+                ">>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<".format(setting)
+            )
             exp.test(setting)
             torch.cuda.empty_cache()
     else:
+        ckpt_path = getattr(args, "eval_checkpoint", "").strip()
+        if not ckpt_path:
+            raise SystemExit(
+                "--is_training 0 requires --eval_checkpoint pointing to a checkpoint file"
+            )
+        ckpt_path = os.path.abspath(os.path.expanduser(ckpt_path))
+        if not os.path.isfile(ckpt_path):
+            raise SystemExit(f"Checkpoint file not found: {ckpt_path}")
+
+        # --- Derive log_dir from checkpoint location when omitted ---
+        if not args.log_dir:
+            candidate_dir = os.path.dirname(ckpt_path)
+            if os.path.basename(candidate_dir) == "checkpoints":
+                candidate_dir = os.path.dirname(candidate_dir)
+            args.log_dir = candidate_dir
+
         ii = 0
-        setting = '{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_dt{}_{}_{}'.format(
+        setting = "{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_{}_{}".format(
             args.task_name,
             args.model_id,
             args.model,
@@ -416,10 +853,29 @@ if __name__ == '__main__':
             args.d_conv,
             args.factor,
             args.embed,
-            args.distil,
-            args.des, ii)
+            args.des,
+            ii,
+        )
 
-        exp = Exp(args)  # set experiments
-        print('>>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'.format(setting))
+        exp = Exp(args)
+        try:
+            checkpoint_obj = torch.load(ckpt_path, map_location=args.device)
+        except Exception as exc:
+            raise SystemExit(f"Failed to load checkpoint from {ckpt_path}: {exc}")
+
+        state_dict = (
+            checkpoint_obj["state_dict"]
+            if isinstance(checkpoint_obj, dict) and "state_dict" in checkpoint_obj
+            else checkpoint_obj
+        )
+        try:
+            exp.model.load_state_dict(state_dict)
+        except Exception as exc:
+            raise SystemExit(
+                f"Checkpoint state dict is incompatible with the current model: {exc}"
+            )
+        print(f"Loaded checkpoint: {ckpt_path}")
+
+        print(">>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<".format(setting))
         exp.test(setting, test=0)
         torch.cuda.empty_cache()

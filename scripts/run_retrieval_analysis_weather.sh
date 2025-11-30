@@ -35,44 +35,44 @@ mkdir -p $(dirname ${RETRIEVAL_CACHE}) || true
 #########################
 # Phase 1: train all TimeBase models
 #########################
-for SEQ_LEN in 720; do
-  LOG_DIR=./logs/long_term_forecast_TimeBase_Weather_sl${SEQ_LEN}_pl${PRED_LEN}
-  mkdir -p "${LOG_DIR}"
-  echo "[TRAIN] TimeBase seq_len=${SEQ_LEN} -> logs at ${LOG_DIR}"
-  python -u "${RUN_PY}" \
-    --task_name long_term_forecast \
-    --model_id TimeBase_Weather_${SEQ_LEN}_${PRED_LEN} \
-    --model TimeBase \
-    --data custom \
-    --root_path "${ROOT_PATH}" \
-    --data_path "${DATA_PATH}" \
-    --features M \
-    --target OT \
-    --freq h \
-    --seq_len ${SEQ_LEN} \
-    --label_len ${LABEL_LEN} \
-    --pred_len ${PRED_LEN} \
-    --enc_in ${ENC_IN} \
-    --dec_in ${DEC_IN} \
-    --c_out ${C_OUT} \
-    --hidden_dim ${HIDDEN_DIM} \
-    --period_len ${PERIOD_LEN} \
-    --basis_num ${BASIS_NUM} \
-    --train_epochs ${TRAIN_EPOCHS} \
-    --batch_size ${BATCH_SIZE} \
-    --learning_rate ${LEARNING_RATE} \
-    --num_workers ${NUM_WORKERS} \
-    --log_dir "${LOG_DIR}" \
-    --gpu_auto \
-    --is_training 1
-  echo "[TRAIN DONE] seq_len=${SEQ_LEN}"
-  echo
-done
+# for SEQ_LEN in 720; do
+#   LOG_DIR=./logs/long_term_forecast_TimeBase_Weather_sl${SEQ_LEN}_pl${PRED_LEN}
+#   mkdir -p "${LOG_DIR}"
+#   echo "[TRAIN] TimeBase seq_len=${SEQ_LEN} -> logs at ${LOG_DIR}"
+#   python -u "${RUN_PY}" \
+#     --task_name long_term_forecast \
+#     --model_id TimeBase_Weather_${SEQ_LEN}_${PRED_LEN} \
+#     --model TimeBase \
+#     --data custom \
+#     --root_path "${ROOT_PATH}" \
+#     --data_path "${DATA_PATH}" \
+#     --features M \
+#     --target OT \
+#     --freq h \
+#     --seq_len ${SEQ_LEN} \
+#     --label_len ${LABEL_LEN} \
+#     --pred_len ${PRED_LEN} \
+#     --enc_in ${ENC_IN} \
+#     --dec_in ${DEC_IN} \
+#     --c_out ${C_OUT} \
+#     --hidden_dim ${HIDDEN_DIM} \
+#     --period_len ${PERIOD_LEN} \
+#     --basis_num ${BASIS_NUM} \
+#     --train_epochs ${TRAIN_EPOCHS} \
+#     --batch_size ${BATCH_SIZE} \
+#     --learning_rate ${LEARNING_RATE} \
+#     --num_workers ${NUM_WORKERS} \
+#     --log_dir "${LOG_DIR}" \
+#     --gpu_auto \
+#     --is_training 1
+#   echo "[TRAIN DONE] seq_len=${SEQ_LEN}"
+#   echo
+# done
 
 #########################
 # Phase 2: run retrieval analysis for each trained model
 #########################
-for SEQ_LEN in 720; do
+for SEQ_LEN in 96 192 336 720; do
   LOG_DIR=./logs/long_term_forecast_TimeBase_Weather_sl${SEQ_LEN}_pl${PRED_LEN}
   CKPT="${LOG_DIR}/checkpoints/checkpoint.pth"
   OUT=./logs/weather_retrieval_seq_len_analysis/seq_len_${SEQ_LEN}/report.json

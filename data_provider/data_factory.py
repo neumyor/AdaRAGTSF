@@ -63,6 +63,9 @@ def data_provider(args, flag):
 
     # 目前只支持预测任务
 
+    # 支持可选的 channel_limit 参数，默认 -1 表示不限制（使用全部通道）
+    channel_limit = getattr(args, 'channel_limit', -1)
+
     # 创建数据集实例
     data_set = Data(
         args=args,
@@ -74,7 +77,8 @@ def data_provider(args, flag):
         target=args.target,           # 目标变量名
         timeenc=timeenc,              # 时间编码方式
         freq=freq,                    # 时间频率
-        seasonal_patterns=None        # 季节性模式（当前未使用）
+        seasonal_patterns=None,       # 季节性模式（当前未使用）
+        channel_limit=channel_limit   # 限制加载的通道数（-1 表示全部）
     )
     
     print(f'{flag} 数据集大小: {len(data_set)}')

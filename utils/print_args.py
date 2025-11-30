@@ -1,59 +1,149 @@
 def print_args(args):
-    print("\033[1m" + "Basic Config" + "\033[0m")
-    print(f'  {"Task Name:":<20}{args.task_name:<20}{"Is Training:":<20}{args.is_training:<20}')
-    print(f'  {"Model ID:":<20}{args.model_id:<20}{"Model:":<20}{args.model:<20}')
-    print()
+    def _fmt(value):
+        if isinstance(value, (list, tuple)):
+            return '[' + ', '.join(map(str, value)) + ']'
+        if isinstance(value, bool):
+            return 'True' if value else 'False'
+        if value in (None, ''):
+            return '-'
+        return str(value)
 
-    print("\033[1m" + "Data Loader" + "\033[0m")
-    print(f'  {"Data:":<20}{args.data:<20}{"Root Path:":<20}{args.root_path:<20}')
-    print(f'  {"Data Path:":<20}{args.data_path:<20}{"Features:":<20}{args.features:<20}')
-    print(f'  {"Target:":<20}{args.target:<20}{"Freq:":<20}{args.freq:<20}')
-    print(f'  {"Log Path:":<20}{args.log_dir:<20}')
-    print()
+    def _get(name):
+        return _fmt(getattr(args, name, '-'))
 
-    if args.task_name in ['long_term_forecast', 'short_term_forecast']:
-        print("\033[1m" + "Forecasting Task" + "\033[0m")
-        print(f'  {"Seq Len:":<20}{args.seq_len:<20}{"Label Len:":<20}{args.label_len:<20}')
-        print(f'  {"Pred Len:":<20}{args.pred_len:<20}{"Seasonal Patterns:":<20}{args.seasonal_patterns:<20}')
-        print(f'  {"Inverse:":<20}{args.inverse:<20}')
+    def _print_section(title, rows):
+        print("\033[1m" + title + "\033[0m")
+        for left_label, left_key, right_label, right_key in rows:
+            line = f'  {left_label:<20}{_get(left_key):<20}'
+            if right_label:
+                line += f'{right_label:<20}{_get(right_key):<20}'
+            print(line)
         print()
 
-    if args.task_name == 'imputation':
-        print("\033[1m" + "Imputation Task" + "\033[0m")
-        print(f'  {"Mask Rate:":<20}{args.mask_rate:<20}')
-        print()
+    _print_section('Basic Config', [
+        ('Task Name:', 'task_name', 'Is Training:', 'is_training'),
+        ('Model ID:', 'model_id', 'Model:', 'model'),
+    ])
 
-    if args.task_name == 'anomaly_detection':
-        print("\033[1m" + "Anomaly Detection Task" + "\033[0m")
-        print(f'  {"Anomaly Ratio:":<20}{args.anomaly_ratio:<20}')
-        print()
+    _print_section('Data Loader', [
+        ('Data:', 'data', 'Root Path:', 'root_path'),
+        ('Data Path:', 'data_path', 'Features:', 'features'),
+        ('Target:', 'target', 'Freq:', 'freq'),
+        ('Log Root:', 'log_root', 'Log Dir:', 'log_dir'),
+    ])
 
-    print("\033[1m" + "Model Parameters" + "\033[0m")
-    print(f'  {"Top k:":<20}{args.top_k:<20}{"Num Kernels:":<20}{args.num_kernels:<20}')
-    print(f'  {"Enc In:":<20}{args.enc_in:<20}{"Dec In:":<20}{args.dec_in:<20}')
-    print(f'  {"C Out:":<20}{args.c_out:<20}{"d model:":<20}{args.d_model:<20}')
-    print(f'  {"n heads:":<20}{args.n_heads:<20}{"e layers:":<20}{args.e_layers:<20}')
-    print(f'  {"d layers:":<20}{args.d_layers:<20}{"d FF:":<20}{args.d_ff:<20}')
-    print(f'  {"Moving Avg:":<20}{args.moving_avg:<20}{"Factor:":<20}{args.factor:<20}')
-    print(f'  {"Distil:":<20}{args.distil:<20}{"Dropout:":<20}{args.dropout:<20}')
-    print(f'  {"Embed:":<20}{args.embed:<20}{"Activation:":<20}{args.activation:<20}')
-    print(f'  {"Output Attention:":<20}{args.output_attention:<20}')
+    if getattr(args, 'task_name', '') in ['long_term_forecast', 'short_term_forecast']:
+        _print_section('Forecasting Window', [
+            ('Seq Len:', 'seq_len', 'Label Len:', 'label_len'),
+            ('Pred Len:', 'pred_len', 'Seasonal Patterns:', 'seasonal_patterns'),
+            ('Inverse:', 'inverse', '', ''),
+        ])
+
+    if getattr(args, 'task_name', '') == 'imputation':
+        _print_section('Imputation Task', [
+            ('Mask Rate:', 'mask_rate', '', ''),
+        ])
+
+    if getattr(args, 'task_name', '') == 'anomaly_detection':
+        _print_section('Anomaly Detection Task', [
+            ('Anomaly Ratio:', 'anomaly_ratio', '', ''),
+        ])
+
+    _print_section('Model Architecture', [
+        ('Expand:', 'expand', 'Conv Kernel:', 'd_conv'),
+        ('Num Kernels:', 'num_kernels', 'Factor:', 'factor'),
+        ('Enc In:', 'enc_in', 'Dec In:', 'dec_in'),
+        ('C Out:', 'c_out', 'd model:', 'd_model'),
+        ('n heads:', 'n_heads', 'e layers:', 'e_layers'),
+        ('d layers:', 'd_layers', 'd FF:', 'd_ff'),
+        ('Dropout:', 'dropout', 'Embed:', 'embed'),
+        ('Activation:', 'activation', 'Use Norm:', 'use_norm'),
+    ])
+
+    _print_section('Retrieval Backend', [
+        ('Top K:', 'topk', 'Backend:', 'retrieval_backend'),
+        ('Normalize Emb:', 'normalize_embeddings', 'Concat Norm Mode:', 'concat_norm_mode'),
+        ('Faiss Index:', 'faiss_index', 'Faiss Metric:', 'faiss_metric'),
+        ('Faiss nlist:', 'faiss_nlist', 'Faiss nprobe:', 'faiss_nprobe'),
+        ('Faiss PQ m:', 'faiss_pq_m', 'Faiss PQ bits:', 'faiss_pq_bits'),
+        ('Cache Dir:', 'retrieval_cache_dir', '', ''),
+    ])
+
+    _print_section('Candidate Weighting', [
+        ('Candidate Tau:', 'candidate_weight_tau', '', ''),
+    ])
+
+    _print_section('Optimization', [
+        ('Num Workers:', 'num_workers', 'Itr:', 'itr'),
+        ('Train Epochs:', 'train_epochs', 'Batch Size:', 'batch_size'),
+        ('Patience:', 'patience', 'Learning Rate:', 'learning_rate'),
+        ('Description:', 'des', 'Loss:', 'loss'),
+        ('Lradj:', 'lradj', 'Use AMP:', 'use_amp'),
+        ('Eval Checkpoint:', 'eval_checkpoint', '', ''),
+    ])
+
+    _print_section('GPU / Device', [
+        ('Use GPU:', 'use_gpu', 'GPU Id:', 'gpu'),
+        ('GPU Auto:', 'gpu_auto', 'Strict Physical:', 'strict_physical_device'),
+        ('Multi GPU:', 'use_multi_gpu', 'Devices:', 'devices'),
+        ('Selected Device:', 'device', '', ''),
+    ])
+
+    aug_rows = [
+        ('Aug Ratio:', 'augmentation_ratio', 'Seed:', 'seed'),
+        ('Extra Tag:', 'extra_tag', '', ''),
+    ]
+    _print_section('Data Augmentation', aug_rows)
+
+    aug_flags = [
+        'jitter', 'scaling', 'permutation', 'randompermutation', 'magwarp', 'timewarp',
+        'windowslice', 'windowwarp', 'rotation', 'spawner', 'dtwwarp', 'shapedtwwarp',
+        'wdba', 'discdtw', 'discsdtw'
+    ]
+    enabled = [name for name in aug_flags if getattr(args, name, False)]
+    print("\033[1m" + "Augmentation Presets" + "\033[0m")
+    print(f'  Enabled: {", ".join(enabled) if enabled else "None"}')
     print()
 
-    print("\033[1m" + "Run Parameters" + "\033[0m")
-    print(f'  {"Num Workers:":<20}{args.num_workers:<20}{"Itr:":<20}{args.itr:<20}')
-    print(f'  {"Train Epochs:":<20}{args.train_epochs:<20}{"Batch Size:":<20}{args.batch_size:<20}')
-    print(f'  {"Patience:":<20}{args.patience:<20}{"Learning Rate:":<20}{args.learning_rate:<20}')
-    print(f'  {"Des:":<20}{args.des:<20}{"Loss:":<20}{args.loss:<20}')
-    print(f'  {"Lradj:":<20}{args.lradj:<20}{"Use Amp:":<20}{args.use_amp:<20}')
-    print()
+    _print_section('PatchMLP Options', [
+        ('Patch Lens:', 'patch_len', 'Decomp Kernel:', 'decomp_kernel'),
+        ('Use RevIN:', 'use_revin', 'RevIN Affine:', 'revin_affine'),
+        ('RevIN Eps:', 'revin_eps', '', ''),
+    ])
 
-    print("\033[1m" + "GPU" + "\033[0m")
-    print(f'  {"Use GPU:":<20}{args.use_gpu:<20}{"GPU:":<20}{args.gpu:<20}')
-    print(f'  {"Use Multi GPU:":<20}{args.use_multi_gpu:<20}{"Devices:":<20}{args.devices:<20}')
-    print()
+    _print_section('CycleNet Options', [
+        ('Cycle:', 'cycle', 'Model Type:', 'model_type'),
+    ])
 
-    print("\033[1m" + "De-stationary Projector Params" + "\033[0m")
-    p_hidden_dims_str = ', '.join(map(str, args.p_hidden_dims))
-    print(f'  {"P Hidden Dims:":<20}{p_hidden_dims_str:<20}{"P Hidden Layers:":<20}{args.p_hidden_layers:<20}') 
-    print()
+    _print_section('BaselineNR Options', [
+        ('Norm Eps:', 'norm_eps', 'Norm Per Channel:', 'norm_per_channel'),
+    ])
+
+    _print_section('PhaseFormerRA', [
+        ('Checkpoint:', 'phaseformer_ckpt', 'Freeze:', 'freeze_phaseformer'),
+    ])
+
+    _print_section('PhaseFormer Hyper', [
+        ('Latent Dim:', 'latent_dim', 'Phase Layers:', 'phase_layers'),
+        ('Phase Enc Hidden:', 'phase_encoder_hidden', 'Predictor Hidden:', 'predictor_hidden'),
+        ('Phase Routers:', 'phase_num_routers', 'Phase Heads:', 'phase_attn_heads'),
+        ('Period Len:', 'period_len', '', ''),
+    ])
+
+    _print_section('SimpleRA', [
+        ('SimpleLinear Ckpt:', 'simplelinear_ckpt', '', ''),
+    ])
+
+    _print_section('TimeRAF', [
+        ('Grad -> Reranker:', 'grad_to_reranker', 'Rho:', 'rho'),
+        ('Tau Teacher:', 'tau_m', 'Tau Student:', 'tau_s'),
+        ('Lambda Rerank:', 'lambda_rerank', 'Share Towers:', 'share_towers'),
+        ('Tower Dropout:', 'tower_dropout', 'Fusion Hidden:', 'fusion_hidden'),
+        ('Fusion Dropout:', 'fusion_dropout', '', ''),
+    ])
+
+    _print_section('FutureFusionRA', [
+        ('Alpha:', 'alpha', 'Gate Tau:', 'gate_tau'),
+        ('Gate Loss Wt:', 'gate_loss_weight', 'KB Stride:', 'kb_stride'),
+        ('Gate Hidden:', 'gate_hidden_dim', 'Max Encode Batch:', 'max_encode_batch'),
+    ])

@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import torch
+import torch.nn as nn
 
 import sys
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -70,6 +71,7 @@ def parse_args():
     parser.add_argument('--enc_in', type=int, default=7)
     parser.add_argument('--hidden_dim', type=int, default=128, help='backbone hidden dimension (H)')
     parser.add_argument('--ckpt_path', type=str, default='', help='path to backbone checkpoint (preferred)')
+    parser.add_argument('--channel_limit', type=int, default=-1, help='If >0, limit number of input channels loaded from dataset')
 
     # Retrieval options
     parser.add_argument('--topk', type=int, default=5)
@@ -86,7 +88,44 @@ def parse_args():
     return parser.parse_args()
 
 
-def load_model_module(ckpt_path) -> Any:
+def load_model_module(ckpt_path, seq_len: int | None = None, hidden_dim: int | None = None) -> Any:
+    """
+    Load a model from checkpoint. If ckpt_path is falsy (None or empty string),
+    return an Identity encoder module that uses the raw input sequence as the
+    embedding. The IdentityEncoder returns the input tensor unchanged (expected
+    shape: (batch, C, L)) so the resulting embedding dim H == L.
+
+    We check that the provided hidden_dim (if any) matches seq_len / input L to
+    avoid silent shape mismatches when downstream code expects a specific
+    embedding size.
+    """
+    # If no checkpoint provided, return an identity encoder module
+    if not ckpt_path or ckpt_path.strip() == '':
+        class IdentityEncoder(nn.Module):
+            def __init__(self, seq_len: int | None, hidden_dim: int | None):
+                super().__init__()
+                # store expectations for later checks
+                self.seq_len = int(seq_len) if seq_len is not None else None
+                self.hidden_dim = int(hidden_dim) if hidden_dim is not None else None
+
+            def encode(self, x: torch.Tensor) -> torch.Tensor:
+                # Expect input x shape: (batch, C, L)
+                if not isinstance(x, torch.Tensor):
+                    x = torch.as_tensor(x)
+                L = x.shape[-1]
+                # If hidden_dim is provided, ensure it matches the temporal length
+                if self.hidden_dim is not None and self.hidden_dim != L:
+                    raise ValueError(
+                        f'IdentityEncoder expected hidden_dim == seq_len (embedding dim), '
+                        f'but hidden_dim={self.hidden_dim} and input length L={L}. '
+                        'Set hidden_dim==seq_len when using identity encoder or provide a checkpoint.'
+                    )
+                # Return input as embedding: shape (batch, C, H) where H == L
+                return x.float()
+        print('No checkpoint path provided, using IdentityEncoder as model.')
+        return IdentityEncoder(seq_len, hidden_dim)
+
+    # otherwise load from checkpoint (existing behavior)
     model_loaded, meta = load_model_from_checkpoint(ckpt_path, device=torch.device('cpu'))
     return model_loaded
         
@@ -305,7 +344,7 @@ def analyze_topk(rb: RetrievalBuilder, split: str = 'valid', top_k: int = 5, ver
     D_idx = idx_all[(history_mse_all < h20) & (future_mse_all > f80) & valid_both]
 
     # cap number of examples per category
-    max_examples = 20
+    max_examples = 5
     A_sel = list(A_idx[:max_examples])
     B_sel = list(B_idx[:max_examples])
     C_sel = list(C_idx[:max_examples])
@@ -337,8 +376,38 @@ def analyze_topk(rb: RetrievalBuilder, split: str = 'valid', top_k: int = 5, ver
                     neigh_idx.append(nbr_idx[int(k)])
         neigh_idx = list(dict.fromkeys(neigh_idx))[:3]
 
-        plt.figure(figsize=(10, 4))
-        plt.subplot(1, 2, 1)
+        # Compute encoded embedding for the query (will be plotted in a 3rd subplot)
+        enc_mean = None
+        enc_per_channel = None
+        # build a tensor for the single query: (L, C) -> (1, C, L)
+        x = torch.as_tensor(split_vals_np[int(i)], dtype=torch.float32)
+        x_q = x.permute(1, 0).unsqueeze(0).contiguous()
+        # move to model device if possible
+        model = getattr(rb, 'model', None)
+        if model is not None:
+            # Follow RetrievalBuilder convention: prefer model.device, then rb.device
+            target_dev = getattr(model, 'device', None)
+            if target_dev is None:
+                target_dev = getattr(rb, 'device', rb.config.get('device', torch.device('cpu')))
+            # move input to target device
+            x_q = x_q.to(target_dev)
+            model = model.to(target_dev)
+            with torch.no_grad():
+                Q_out = model.encode(x_q)
+            if isinstance(Q_out, torch.Tensor):
+                Q_np = Q_out.detach().cpu().numpy().astype(np.float32)
+            else:
+                Q_np = np.asarray(Q_out, dtype=np.float32)
+            # Q_np expected shape: (1, C, H)
+            if Q_np.ndim == 3:
+                enc_per_channel = Q_np[0]  # (C, H)
+                # apply same normalization convention as RetrievalBuilder: z-score across embedding dim
+                if getattr(rb, 'normalize_embeddings', False):
+                    enc_per_channel = zscore_np(enc_per_channel, axis=1, eps=getattr(rb, 'normalize_eps', 1e-6))
+                enc_mean = enc_per_channel.mean(axis=0)
+
+        plt.figure(figsize=(12, 4))
+        plt.subplot(1, 3, 1)
         plt.plot(q_hist, label='query_hist_z', color='black', linewidth=2)
         for j, nid in enumerate(neigh_idx):
             neigh_hist = zscore_np(train_vals_np[nid], axis=0).mean(axis=1)
@@ -347,7 +416,7 @@ def analyze_topk(rb: RetrievalBuilder, split: str = 'valid', top_k: int = 5, ver
         plt.title(f'sample_{i} {kind_label} history (mse:{hist_mse_val:.6f})')
         plt.legend()
 
-        plt.subplot(1, 2, 2)
+        plt.subplot(1, 3, 2)
         plt.plot(q_fut, label='query_fut_z', color='black', linewidth=2)
         for j, nid in enumerate(neigh_idx):
             neigh_fut = zscore_np(train_futs_np[nid], axis=0).mean(axis=1)
@@ -355,6 +424,24 @@ def analyze_topk(rb: RetrievalBuilder, split: str = 'valid', top_k: int = 5, ver
         fut_mse_val = future_mse_all[i] if not np.isnan(future_mse_all[i]) else float('nan')
         plt.title(f'sample_{i} {kind_label} future (mse:{fut_mse_val:.6f})')
         plt.legend()
+
+        # 3rd subplot: encoded embedding values (x-axis: embedding dimension, y-axis: value)
+        plt.subplot(1, 3, 3)
+        if enc_mean is not None:
+            plt.plot(enc_mean, label='query_enc_mean', color='purple', linewidth=2)
+            # if number of channels is small, overlay per-channel embeddings lightly
+            try:
+                C_local = enc_per_channel.shape[0]
+            except Exception:
+                C_local = 0
+            if C_local > 0 and C_local <= 8:
+                for ch in range(C_local):
+                    plt.plot(enc_per_channel[ch], linestyle='--', alpha=0.4, label=f'chan{ch}_enc')
+            plt.title(f'sample_{i} {kind_label} encoded (mean over channels)')
+            plt.legend(fontsize='small')
+        else:
+            plt.text(0.5, 0.5, 'encode unavailable', horizontalalignment='center', verticalalignment='center')
+            plt.title(f'sample_{i} {kind_label} encoded')
 
         out_path = os.path.join(out_dir, f'sample_{i}_{kind_label}.png')
         plt.tight_layout()
@@ -444,6 +531,7 @@ def main():
     args.num_workers = getattr(args, 'num_workers', 4)
     args.enc_in = int(args.enc_in)
     args.pred_len = int(args.pred_len)
+    args.channel_limit = int(getattr(args, 'channel_limit', -1))
 
     # Load datasets using data_provider
     print('Loading datasets...')
@@ -454,7 +542,9 @@ def main():
 
     # Load model/encoder module
     print(f"Loading encoder from checkpoint '{args.ckpt_path}'...")
-    model = load_model_module(args.ckpt_path)
+    # pass seq_len and hidden_dim so IdentityEncoder can validate shapes when used
+    model = load_model_module(args.ckpt_path, seq_len=getattr(args, 'seq_len', None),
+                              hidden_dim=getattr(args, 'hidden_dim', None))
     model.eval()
 
     # Build RetrievalBuilder config and instance

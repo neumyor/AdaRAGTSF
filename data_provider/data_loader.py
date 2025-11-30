@@ -18,7 +18,7 @@ warnings.filterwarnings('ignore')
 class Dataset_ETT_hour(Dataset):
     def __init__(self, args, root_path, flag='train', size=None,
                  features='S', data_path='ETTh1.csv',
-                 target='OT', scale=True, timeenc=0, freq='h', seasonal_patterns=None):
+                 target='OT', scale=True, timeenc=0, freq='h', seasonal_patterns=None, channel_limit=-1):
         # size [seq_len, label_len, pred_len]
         self.args = args
         # info
@@ -35,11 +35,13 @@ class Dataset_ETT_hour(Dataset):
         type_map = {'train': 0, 'val': 1, 'test': 2}
         self.set_type = type_map[flag]
 
+        # attributes
         self.features = features
         self.target = target
         self.scale = scale
         self.timeenc = timeenc
         self.freq = freq
+        self.channel_limit = channel_limit
 
         self.root_path = root_path
         self.data_path = data_path
@@ -56,7 +58,19 @@ class Dataset_ETT_hour(Dataset):
         border2 = border2s[self.set_type]
 
         if self.features == 'M' or self.features == 'MS':
-            cols_data = df_raw.columns[1:]
+            # 所有数据列（排除 date 列）
+            cols_all = list(df_raw.columns[1:])
+            if self.channel_limit is not None and self.channel_limit > 0:
+                # 选取前 channel_limit 个通道；若 target 不在选中列中，则把最后一列替换为 target（以保证能预测目标）
+                cols_selected = cols_all[:self.channel_limit]
+                if self.target in cols_all and self.target not in cols_selected:
+                    if len(cols_selected) == 0:
+                        cols_selected = [self.target]
+                    else:
+                        cols_selected[-1] = self.target
+                cols_data = cols_selected
+            else:
+                cols_data = cols_all
             df_data = df_raw[cols_data]
         elif self.features == 'S':
             df_data = df_raw[[self.target]]
@@ -117,7 +131,7 @@ class Dataset_ETT_hour(Dataset):
 class Dataset_ETT_minute(Dataset):
     def __init__(self, args, root_path, flag='train', size=None,
                  features='S', data_path='ETTm1.csv',
-                 target='OT', scale=True, timeenc=0, freq='t', seasonal_patterns=None):
+                 target='OT', scale=True, timeenc=0, freq='t', seasonal_patterns=None, channel_limit=-1):
         # size [seq_len, label_len, pred_len]
         self.args = args
         # info
@@ -139,6 +153,7 @@ class Dataset_ETT_minute(Dataset):
         self.scale = scale
         self.timeenc = timeenc
         self.freq = freq
+        self.channel_limit = channel_limit
 
         self.root_path = root_path
         self.data_path = data_path
@@ -155,7 +170,17 @@ class Dataset_ETT_minute(Dataset):
         border2 = border2s[self.set_type]
 
         if self.features == 'M' or self.features == 'MS':
-            cols_data = df_raw.columns[1:]
+            cols_all = list(df_raw.columns[1:])
+            if self.channel_limit is not None and self.channel_limit > 0:
+                cols_selected = cols_all[:self.channel_limit]
+                if self.target in cols_all and self.target not in cols_selected:
+                    if len(cols_selected) == 0:
+                        cols_selected = [self.target]
+                    else:
+                        cols_selected[-1] = self.target
+                cols_data = cols_selected
+            else:
+                cols_data = cols_all
             df_data = df_raw[cols_data]
         elif self.features == 'S':
             df_data = df_raw[[self.target]]
@@ -219,7 +244,7 @@ class Dataset_ETT_minute(Dataset):
 class Dataset_Custom(Dataset):
     def __init__(self, args, root_path, flag='train', size=None,
                  features='S', data_path='ETTh1.csv',
-                 target='OT', scale=True, timeenc=0, freq='h', seasonal_patterns=None):
+                 target='OT', scale=True, timeenc=0, freq='h', seasonal_patterns=None, channel_limit=-1):
         # size [seq_len, label_len, pred_len]
         self.args = args
         # info
@@ -241,6 +266,7 @@ class Dataset_Custom(Dataset):
         self.scale = scale
         self.timeenc = timeenc
         self.freq = freq
+        self.channel_limit = channel_limit
 
         self.root_path = root_path
         self.data_path = data_path
@@ -267,7 +293,17 @@ class Dataset_Custom(Dataset):
         border2 = border2s[self.set_type]
 
         if self.features == 'M' or self.features == 'MS':
-            cols_data = df_raw.columns[1:]
+            cols_all = list(df_raw.columns[1:])
+            if self.channel_limit is not None and self.channel_limit > 0:
+                cols_selected = cols_all[:self.channel_limit]
+                if self.target in cols_all and self.target not in cols_selected:
+                    if len(cols_selected) == 0:
+                        cols_selected = [self.target]
+                    else:
+                        cols_selected[-1] = self.target
+                cols_data = cols_selected
+            else:
+                cols_data = cols_all
             df_data = df_raw[cols_data]
         elif self.features == 'S':
             df_data = df_raw[[self.target]]

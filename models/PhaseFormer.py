@@ -552,6 +552,11 @@ class Model(nn.Module):
         B, C, L = x_bcl.shape
         assert C == self.enc_in, f"Channel mismatch: got {C}, expected {self.enc_in}"
 
+        # Dynamic calculation for variable L
+        num_periods_input = (L + self.period_len - 1) // self.period_len
+        total_len_in = num_periods_input * self.period_len
+        pad_seq_len = total_len_in - L
+
         # 1) RevIN normalization on (B, L, C)
         x_lc = x_bcl.permute(0, 2, 1).contiguous()  # (B, L, C)
         if getattr(self, "use_revin", False):
@@ -563,22 +568,24 @@ class Model(nn.Module):
 
         # 2) Prepare (B, C, L_total) with circular padding to full periods
         x = x_in.permute(0, 2, 1).contiguous()  # (B, C, L)
-        if self.pad_seq_len > 0:
-            x = F.pad(x, (0, self.pad_seq_len), mode="circular")  # (B, C, total_len_in)
+        if pad_seq_len > 0:
+            x = F.pad(x, (0, pad_seq_len), mode="circular")  # (B, C, total_len_in)
 
         # 3) Split to periods and phase view
-        x_periods = x.view(B, C, self.num_periods_input, self.period_len)  # (B, C, P_in, L)
+        x_periods = x.view(B, C, num_periods_input, self.period_len)  # (B, C, P_in, L)
         phase_series = self._to_phase_series(x_periods)  # (B, C, L, P_in)
 
-        # 4) Embedding and routing to obtain Z: (B, C, L, D)
+        # 4) Embedding
         Z = self.embedding(phase_series)
+        routing_units = self.routing_layers
+       
         phase_series_cur = phase_series
-        for layer_index, unit in enumerate(self.routing_layers):
+        for layer_index, unit in enumerate(routing_units):
             Z, y_phase_steps_p_in = unit(phase_series_cur, Z)
-            if layer_index < len(self.routing_layers) - 1:
+            if layer_index < len(routing_units) - 1:
                 phase_series_cur = y_phase_steps_p_in
 
-        # 5) Flatten tokens to (B, C, H) with H = L * D
+        # 6) Flatten tokens to (B, C, H) with H = L * D
         Bz, Cz, Lz, Dz = Z.shape
         assert Lz == self.period_len and Dz == self.latent_dim, "Z shape mismatch with period_len/latent_dim"
         h_bch = Z.reshape(Bz, Cz, Lz * Dz)
