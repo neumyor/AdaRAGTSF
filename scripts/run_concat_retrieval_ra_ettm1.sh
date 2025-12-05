@@ -3,10 +3,10 @@
 # Train ConcatRetrievalRA and PhaseFormer on ETTm1 dataset with different seq_len values: 96, 192, 336, 720
 
 # List of seq_len values to test
-SEQ_LENS=(96)
+SEQ_LENS=(192 336)
 
 # Train ConcatRetrievalRA for each seq_len under different normalization modes
-NORM_MODES=(none local_revin global_revin)
+NORM_MODES=(local_revin)
 for SEQ_LEN in "${SEQ_LENS[@]}"; do
     for NORM_MODE in "${NORM_MODES[@]}"; do
         echo "Training ConcatRetrievalRA with seq_len=$SEQ_LEN, concat_norm_mode=$NORM_MODE"

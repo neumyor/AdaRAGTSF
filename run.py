@@ -109,6 +109,29 @@ def _add_model_specific_arguments(parser):
             group.add_argument(*option_strings, **kwargs)
 
     register_group(
+        "ConcatRetrievalRA",
+        "concatretrievalra",
+        [
+            dict(
+                name="concat_scheme",
+                kwargs=dict(
+                    type=str,
+                    default="in_context",
+                    help="Concatenation scheme for ConcatRetrievalRA: ['in_context', 'standard_rag', 'history_align', 'no_future']",
+                ),
+            ),
+            dict(
+                name="concat_norm_mode",
+                kwargs=dict(
+                    type=str,
+                    default="none",
+                    help="Normalization on concatenated inputs for ConcatRetrievalRA: ['none', 'local_revin', 'global_revin']",
+                ),
+            ),
+        ],
+    )
+
+    register_group(
         "PatchMLP",
         "patchmlp",
         [
@@ -420,18 +443,11 @@ def _add_model_specific_arguments(parser):
     return parser
 
 
-if __name__ == "__main__":
-    # --- Seed all RNGs for reproducibility ---
-    fix_seed = 0
-    random.seed(fix_seed)
-    np.random.seed(fix_seed)
-    torch.manual_seed(fix_seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
-
-    # --- CLI parser bootstrap ---
+def build_arg_parser(add_help=True):
+    """Construct the canonical CLI parser so other scripts can reuse it."""
     parser = argparse.ArgumentParser(
-        description="RAFT: Retrieval-Augmented Forecasting of Time-series"
+        description="RAFT: Retrieval-Augmented Forecasting of Time-series",
+        add_help=add_help,
     )
 
     # --- Basic experiment config ---
@@ -519,6 +535,7 @@ if __name__ == "__main__":
         "--d_conv", type=int, default=4, help="conv kernel size for Mamba"
     )
     parser.add_argument("--num_kernels", type=int, default=6, help="for Inception")
+    parser.add_argument("--channel_limit", type=int, default=-1, help="limit the number of channels to load, -1 for all")
     parser.add_argument("--enc_in", type=int, default=7, help="encoder input size")
     parser.add_argument("--dec_in", type=int, default=7, help="decoder input size")
     parser.add_argument("--c_out", type=int, default=7, help="output size")
@@ -592,12 +609,6 @@ if __name__ == "__main__":
         type=str,
         default="./cache/retrieval",
         help="directory to store retrieval caches and indices",
-    )
-    parser.add_argument(
-        "--concat_norm_mode",
-        type=str,
-        default="none",
-        help="Normalization on concatenated inputs for ConcatRetrievalRA: ['none', 'local_revin', 'global_revin']",
     )
 
     # --- Candidate weighting options ---
@@ -768,6 +779,20 @@ if __name__ == "__main__":
     # --- Model-specific options ---
     _add_model_specific_arguments(parser)
 
+    return parser
+
+
+if __name__ == "__main__":
+    # --- Seed all RNGs for reproducibility ---
+    fix_seed = 0
+    random.seed(fix_seed)
+    np.random.seed(fix_seed)
+    torch.manual_seed(fix_seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+    # --- CLI parser bootstrap ---
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     _configure_device(args)
@@ -785,11 +810,12 @@ if __name__ == "__main__":
         for ii in range(args.itr):
             # --- Configure experiment run ---
             exp = Exp(args)
-            setting = "{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_{}_{}".format(
+            setting = "{}_{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_{}".format(
                 args.task_name,
                 args.model_id,
                 args.model,
                 args.data,
+                args.des,
                 args.features,
                 args.seq_len,
                 args.label_len,
@@ -803,7 +829,6 @@ if __name__ == "__main__":
                 args.d_conv,
                 args.factor,
                 args.embed,
-                args.des,
                 ii,
             )
 
@@ -835,11 +860,12 @@ if __name__ == "__main__":
             args.log_dir = candidate_dir
 
         ii = 0
-        setting = "{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_{}_{}".format(
+        setting = "{}_{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_{}".format(
             args.task_name,
             args.model_id,
             args.model,
             args.data,
+            args.des,
             args.features,
             args.seq_len,
             args.label_len,
@@ -853,7 +879,6 @@ if __name__ == "__main__":
             args.d_conv,
             args.factor,
             args.embed,
-            args.des,
             ii,
         )
 

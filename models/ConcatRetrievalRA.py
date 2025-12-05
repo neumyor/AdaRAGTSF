@@ -5,12 +5,18 @@ Normalization modes:
     - none:     disable extra normalization (legacy behavior)
     - local_revin: RevIN per sample/per channel for all concatenated segments
     - global_revin: neighbor segments use corpus-level stats, current segment uses sample stats; outputs revert via sample stats
+
+Concatenation schemes (select via configs.concat_scheme):
+    - in_context / icl:        [H_neigh, F_neigh, H_curr] (default Few-shot style)
+    - standard_rag / rag:      [H_curr, H_neigh, F_neigh]
+    - history_align:           [H_neigh, H_curr, F_neigh]
+    - no_future / ablated:     [H_neigh, H_curr]
 """
 
 from __future__ import annotations
 
 import os
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 from tqdm import tqdm
 from easydict import EasyDict
 
@@ -51,6 +57,26 @@ class IdentityModel(nn.Module):
 
 
 class Model(nn.Module):
+    _SCHEME_SEGMENTS = {
+        "in_context": ("nbr_hist", "nbr_fut", "cur_hist"),
+        "standard_rag": ("cur_hist", "nbr_hist", "nbr_fut"),
+        "history_align": ("nbr_hist", "cur_hist", "nbr_fut"),
+        "no_future": ("nbr_hist", "cur_hist"),
+    }
+
+    _SCHEME_ALIASES = {
+        "icl": "in_context",
+        "scheme_a": "in_context",
+        "in-context": "in_context",
+        "rag": "standard_rag",
+        "scheme_b": "standard_rag",
+        "history_alignment": "history_align",
+        "scheme_c": "history_align",
+        "ablated": "no_future",
+        "no_future": "no_future",
+        "scheme_d": "no_future",
+    }
+
     def __init__(self, configs, individual: bool = False):
         super(Model, self).__init__()
 
@@ -73,6 +99,15 @@ class Model(nn.Module):
                 " expected one of ['none', 'local_revin', 'global_revin']"
             )
 
+        scheme_raw = str(getattr(configs, "concat_scheme", "in_context") or "in_context").lower()
+        scheme_canonical = self._SCHEME_ALIASES.get(scheme_raw, scheme_raw)
+        if scheme_canonical not in self._SCHEME_SEGMENTS:
+            raise ValueError(
+                f"Unsupported concat_scheme={scheme_raw}; expected one of {sorted(self._SCHEME_SEGMENTS)}"
+            )
+        self.concat_scheme: str = scheme_canonical
+        self.concat_total_len: int = self._compute_concat_len()
+
         # --- The main forecaster for all variables ---
         self.model: nn.Module
 
@@ -85,9 +120,8 @@ class Model(nn.Module):
         
         # Initialize new forecaster BackboneModel
         # Set seq_len to concatenated length for proper initialization
-        concat_len = 2 * self.seq_len + self.pred_len
         configs_concat = EasyDict(vars(configs))
-        configs_concat["seq_len"] = concat_len
+        configs_concat["seq_len"] = self.concat_total_len
         configs_concat["use_revin"] = False  # Disable RevIN for the backbone forecaster
         self.model = BackboneModel(configs_concat)
 
@@ -131,6 +165,18 @@ class Model(nn.Module):
         sd = np.clip(sd, eps, None)
         y = (x - mu) / sd
         return y.astype(np.float32, copy=False)
+
+    def _compute_concat_len(self) -> int:
+        """Return total temporal length implied by the current concat scheme."""
+        total = 0
+        for segment_name in self._SCHEME_SEGMENTS[self.concat_scheme]:
+            if segment_name in {"nbr_hist", "cur_hist"}:
+                total += self.seq_len
+            elif segment_name == "nbr_fut":
+                total += self.pred_len
+            else:
+                raise ValueError(f"Unknown segment name {segment_name}")
+        return total
 
     # -----------------------------
     # Dataset preparation
@@ -217,14 +263,16 @@ class Model(nn.Module):
         index: torch.Tensor,
         mode: str,
         y_true: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        return_neighbors: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         """
         Main entry to produce predictions. For each sample and variable, retrieve top-1 neighbor,
         concatenate neighbor's history, future, and current history, then feed to backbone.
         x: (B, seq_len, C)
         index: (B,) long tensor of sample indices within the current split
         mode: 'train' | 'valid' | 'test'
-        returns: y_hat (B, pred_len, C)
+        return_neighbors: when True, also return the raw neighbor history and future tensors.
+        returns: y_hat (B, pred_len, C) or (y_hat, nbr_hist_raw, nbr_fut_raw)
         """
         assert mode in ("train", "valid", "test")
         if not self._prepared:
@@ -279,9 +327,17 @@ class Model(nn.Module):
         nn_idx_t = torch.from_numpy(nn_idx_all.astype(np.int64))  # CPU (C,B,K)
         nn_idx_clamped = nn_idx_t.clamp(min=0)  # (C,B,K)
 
-        # For each channel, concatenate: nbr_hist (seq_len), nbr_fut (pred_len), cur_hist (seq_len)
-        concat_len = 2 * seq_len + pred_len
-        x_concat = torch.zeros((B, concat_len, C), dtype=torch.float32, device=device)
+        # For each channel, concatenate segments per requested scheme
+        x_concat = torch.zeros((B, self.concat_total_len, C), dtype=torch.float32, device=device)
+        neighbor_hist_raw: Optional[torch.Tensor] = None
+        neighbor_fut_raw: Optional[torch.Tensor] = None
+        if return_neighbors:
+            neighbor_hist_raw = torch.zeros(
+                (B, seq_len, C), dtype=torch.float32, device=device
+            )
+            neighbor_fut_raw = torch.zeros(
+                (B, pred_len, C), dtype=torch.float32, device=device
+            )
 
         for c in range(C):
             # Neighbor indices for channel c: (B, K)
@@ -298,6 +354,10 @@ class Model(nn.Module):
                 B, K, pred_len
             )  # (B, K, pred_len)
             nbr_fut = nbr_fut_full[:, 0, :].to(device)  # (B, pred_len) since K=1
+
+            if return_neighbors and neighbor_hist_raw is not None and neighbor_fut_raw is not None:
+                raw_hist = nbr_hist.clone()
+                raw_fut = nbr_fut.clone()
 
             # Current history: (B, seq_len)
             cur_hist = x_in[:, :, c]  # (B, seq_len)
@@ -317,13 +377,22 @@ class Model(nn.Module):
                 nbr_fut = (nbr_fut - g_mean) / g_std
                 cur_hist = (cur_hist - mean_c) / std_c
 
-            # Concatenate: nbr_hist, nbr_fut, cur_hist -> (B, concat_len)
-            concat_seq = torch.cat(
-                [nbr_hist, nbr_fut, cur_hist], dim=1
-            )  # (B, concat_len)
+            concat_segments = []
+            for segment_name in self._SCHEME_SEGMENTS[self.concat_scheme]:
+                if segment_name == "nbr_hist":
+                    concat_segments.append(nbr_hist)
+                elif segment_name == "nbr_fut":
+                    concat_segments.append(nbr_fut)
+                else:  # cur_hist
+                    concat_segments.append(cur_hist)
+            concat_seq = torch.cat(concat_segments, dim=1)
 
             # Assign to x_concat
             x_concat[:, :, c] = concat_seq
+
+            if return_neighbors and neighbor_hist_raw is not None and neighbor_fut_raw is not None:
+                neighbor_hist_raw[:, :, c] = raw_hist
+                neighbor_fut_raw[:, :, c] = raw_fut
 
         y_hat = self.model.forward(x_concat)
 
@@ -331,10 +400,25 @@ class Model(nn.Module):
             assert local_mean is not None and local_std is not None
             y_hat = y_hat * local_std.unsqueeze(1) + local_mean.unsqueeze(1)
 
+        if return_neighbors:
+            assert neighbor_hist_raw is not None and neighbor_fut_raw is not None
+            return y_hat, neighbor_hist_raw, neighbor_fut_raw
+
         return y_hat
 
     def forward(
-        self, x_enc, index, mode="train", y_true: Optional[torch.Tensor] = None
+        self,
+        x_enc,
+        index,
+        mode="train",
+        y_true: Optional[torch.Tensor] = None,
+        return_neighbors: bool = False,
     ):
         assert self.task_name in ["long_term_forecast", "short_term_forecast"]
-        return self.forecast(x_enc, index, mode, y_true=y_true)
+        return self.forecast(
+            x_enc,
+            index,
+            mode,
+            y_true=y_true,
+            return_neighbors=return_neighbors,
+        )

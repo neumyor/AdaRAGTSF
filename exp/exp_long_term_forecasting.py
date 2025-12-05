@@ -368,12 +368,19 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 state_dict = loaded_obj
             self.model.load_state_dict(state_dict)
 
-        folder_path = './test_results/' + setting + '/'
-        if not os.path.exists(folder_path):
-            os.makedirs(folder_path)
 
-        def _collect_predictions(data_obj, data_loader, mode, save_visuals=False, visual_dir=None, log_shapes=False):
+        def _collect_predictions(
+            data_obj,
+            data_loader,
+            mode,
+            save_visuals=False,
+            visual_dir=None,
+            log_shapes=False,
+            capture_neighbors=False,
+        ):
             preds, trues = [], []
+            neighbor_hists, neighbor_futs = [], []
+            collected_indices = []
             self.model.eval()
             with torch.no_grad():
                 for i, (index, batch_x, batch_y, batch_x_mark, batch_y_mark) in enumerate(data_loader):
@@ -387,7 +394,17 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                     dec_inp = torch.cat([batch_y[:, :self.args.label_len, :], dec_inp], dim=1).float().to(self.device)
 
                     if self.args.model in RETRIEVAL_MODELS:
-                        outputs = self.model(batch_x, index, mode=mode)
+                        if capture_neighbors:
+                            outputs, nbr_hist, nbr_fut = self.model(
+                                batch_x,
+                                index,
+                                mode=mode,
+                                return_neighbors=True,
+                            )
+                            neighbor_hists.append(nbr_hist.detach().cpu().numpy())
+                            neighbor_futs.append(nbr_fut.detach().cpu().numpy())
+                        else:
+                            outputs = self.model(batch_x, index, mode=mode)
                     else:
                         if self.args.use_amp:
                             with torch.cuda.amp.autocast():
@@ -410,6 +427,12 @@ class Exp_Long_Term_Forecast(Exp_Basic):
 
                     preds.append(outputs)
                     trues.append(batch_y)
+                    # Keep track of dataset indices for downstream analysis/debugging
+                    if index is not None:
+                        if torch.is_tensor(index):
+                            collected_indices.append(index.detach().cpu().numpy())
+                        else:
+                            collected_indices.append(np.asarray(index))
 
                     if save_visuals and visual_dir and i % 20 == 0:
                         input_data = batch_x.detach().cpu().numpy()
@@ -428,13 +451,35 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             trues = trues.reshape(-1, trues.shape[-2], trues.shape[-1])
             if log_shapes:
                 print(f'{mode} shape:', preds.shape, trues.shape)
-            return preds, trues
+            if capture_neighbors and neighbor_hists and neighbor_futs:
+                neighbor_hists = np.concatenate(neighbor_hists, axis=0)
+                neighbor_futs = np.concatenate(neighbor_futs, axis=0)
+            else:
+                neighbor_hists = None
+                neighbor_futs = None
+            if collected_indices:
+                indices = np.concatenate(collected_indices, axis=0)
+            else:
+                indices = np.array([], dtype=np.int64)
+            return preds, trues, neighbor_hists, neighbor_futs, indices
 
-        test_preds, test_trues = _collect_predictions(
-            test_data, test_loader, mode='test', save_visuals=True, visual_dir=folder_path, log_shapes=True
+        test_preds, test_trues, test_neighbor_hist, test_neighbor_fut, test_indices = _collect_predictions(
+            test_data,
+            test_loader,
+            mode='test',
+            save_visuals=False,
+            visual_dir=folder_path,
+            log_shapes=True,
+            capture_neighbors=(self.args.model in RETRIEVAL_MODELS),
         )
-        vali_preds, vali_trues = _collect_predictions(
-            vali_data, vali_loader, mode='valid', save_visuals=False, visual_dir=None, log_shapes=False
+        vali_preds, vali_trues, _, _, vali_indices = _collect_predictions(
+            vali_data,
+            vali_loader,
+            mode='valid',
+            save_visuals=False,
+            visual_dir=None,
+            log_shapes=False,
+            capture_neighbors=False,
         )
 
         # result save
@@ -469,10 +514,16 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         f.write('\n')
         f.close()
 
-        np.save(folder_path + 'metrics.npy', np.array([test_mae, test_mse, test_rmse, test_mape, test_mspe]))
-        np.save(folder_path + 'pred.npy', test_preds)
-        np.save(folder_path + 'true.npy', test_trues)
+        np.save(folder_path + 'test_metrics.npy', np.array([test_mae, test_mse, test_rmse, test_mape, test_mspe]))
+        np.save(folder_path + 'test_pred.npy', test_preds)
+        np.save(folder_path + 'test_true.npy', test_trues)
+        np.save(folder_path + 'test_indices.npy', test_indices)
+        # todo: save neighbor sequences if needed
         np.save(os.path.join(folder_path, 'val_metrics.npy'), np.array([val_mae, val_mse, val_rmse, val_mape, val_mspe]))
+        np.save(os.path.join(folder_path, 'val_indices.npy'), vali_indices)
+        if test_neighbor_hist is not None and test_neighbor_fut is not None:
+            np.save(os.path.join(folder_path, 'test_neighbor_hist.npy'), test_neighbor_hist)
+            np.save(os.path.join(folder_path, 'test_neighbor_fut.npy'), test_neighbor_fut)
 
         logger.info(
             f"Dataset: {self.args.data}, Model: {self.args.model}, Seq_len: {self.args.seq_len}, Pred_len: {self.args.pred_len}, "

@@ -6,6 +6,8 @@ STD-MAE/
 test_results/
 logs/
 old_logs/
+*logs/
+*results/
 result_*.txt
 cache/
 
