@@ -117,6 +117,44 @@ class Model(nn.Module):
         )
         self.normalize_eps: float = float(getattr(configs, "normalize_eps", 1e-6))
 
+        # --- Difficulty-aware gating controls ---
+        self.difficulty_mode: str = str(
+            getattr(configs, "difficulty_mode", "original") or "original"
+        ).lower()
+        if self.difficulty_mode not in {
+            "original",
+            "difficulty-hard-gate",
+            "difficulty-soft-gate",
+        }:
+            raise ValueError(
+                f"Unsupported difficulty_mode={self.difficulty_mode}; "
+                "expected one of ['original', 'difficulty-hard-gate', 'difficulty-soft-gate']"
+            )
+        self.difficulty_results_dir: Optional[str] = getattr(
+            configs, "difficulty_results_dir", None
+        )
+        self.default_difficulty_value: float = float(
+            getattr(configs, "default_difficulty_value", 0.0)
+        )
+        self.hard_gate_threshold: float = float(
+            getattr(configs, "hard_gate_threshold", 0.7)
+        )
+        self.hard_gate_low_scale: float = float(
+            getattr(configs, "hard_gate_low_scale", 0.0)
+        )
+        self.hard_gate_high_scale: float = float(
+            getattr(configs, "hard_gate_high_scale", 1.0)
+        )
+        soft_gate_hidden = int(getattr(configs, "soft_gate_hidden_dim", 16))
+        if self.difficulty_mode == "difficulty-soft-gate":
+            self.soft_gate_mlp = nn.Sequential(
+                nn.Linear(1, soft_gate_hidden),
+                nn.ReLU(),
+                nn.Linear(soft_gate_hidden, 1),
+            )
+        else:
+            self.soft_gate_mlp = None
+
         
         # Initialize new forecaster BackboneModel
         # Set seq_len to concatenated length for proper initialization
@@ -144,6 +182,14 @@ class Model(nn.Module):
         # Normalization statistics placeholders
         self.global_mean: Optional[torch.Tensor] = None
         self.global_std: Optional[torch.Tensor] = None
+
+        # Difficulty metadata caches
+        self.sample_difficulty: Dict[str, Optional[torch.Tensor]] = {
+            "train": None,
+            "valid": None,
+            "test": None,
+        }
+        self._difficulty_stats: Dict[str, Tuple[float, float]] = {}
 
         self._prepared: bool = False
 
@@ -177,6 +223,218 @@ class Model(nn.Module):
             else:
                 raise ValueError(f"Unknown segment name {segment_name}")
         return total
+
+    # -----------------------------
+    # Difficulty helpers
+    # -----------------------------
+    def _extract_metric_columns(
+        self, diff_array: np.ndarray, indices: Optional[np.ndarray]
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        arr = np.asarray(diff_array)
+        if arr.ndim == 1:
+            return arr.astype(np.float64), None
+
+        # Treat the first non-index column as MAE and the optional second as MSE
+        metrics_cols: List[np.ndarray] = []
+        for col_idx in range(arr.shape[1]):
+            col = arr[:, col_idx]
+            if (
+                indices is not None
+                and indices.shape == col.shape
+                and np.array_equal(col.astype(np.int64), indices.astype(np.int64))
+            ):
+                continue
+            metrics_cols.append(col.astype(np.float64))
+
+        if not metrics_cols:
+            metrics_cols.append(arr[:, 0].astype(np.float64))
+
+        mae_vals = metrics_cols[0]
+        mse_vals = metrics_cols[1] if len(metrics_cols) > 1 else None
+        return mae_vals, mse_vals
+
+    def _normalize_metric(self, values: Optional[np.ndarray], stats_key: str) -> Optional[np.ndarray]:
+        if values is None:
+            return None
+        stats = self._difficulty_stats.get(stats_key)
+        if not stats:
+            return None
+        min_val, max_val = stats
+        denom = max(max_val - min_val, self.normalize_eps)
+        normalized = (values - min_val) / denom
+        return np.clip(normalized, 0.0, 1.0)
+
+    def _convert_metrics_to_difficulty(
+        self, mae_vals: Optional[np.ndarray], mse_vals: Optional[np.ndarray]
+    ) -> Optional[np.ndarray]:
+        mae_norm = self._normalize_metric(mae_vals, "mae")
+        mse_norm = self._normalize_metric(mse_vals, "mse")
+        if mae_norm is None and mse_norm is None:
+            return None
+        if mae_norm is None:
+            return mse_norm
+        if mse_norm is None:
+            return mae_norm
+        return 0.5 * (mae_norm + mse_norm)
+
+    def _build_difficulty_vector(
+        self,
+        indices: Optional[np.ndarray],
+        difficulty_values: np.ndarray,
+        target_size: Optional[int] = None,
+    ) -> Optional[np.ndarray]:
+        if difficulty_values is None:
+            return None
+        diff = difficulty_values.astype(np.float32, copy=False)
+        if indices is None:
+            if target_size is None:
+                return diff
+            vector = np.full(target_size, self.default_difficulty_value, dtype=np.float32)
+            limit = min(target_size, diff.shape[0])
+            vector[:limit] = diff[:limit]
+            return vector
+
+        idx = indices.astype(np.int64)
+        if idx.size == 0:
+            if target_size is None:
+                return diff
+            return np.full(target_size, self.default_difficulty_value, dtype=np.float32)
+
+        max_idx = int(idx.max())
+        base_size = max_idx + 1
+        if target_size is not None:
+            size = max(base_size, int(target_size))
+        else:
+            size = base_size
+        vector = np.full(size, self.default_difficulty_value, dtype=np.float32)
+        valid = (idx >= 0) & (idx < size)
+        vector[idx[valid]] = diff[valid]
+        return vector
+
+    def _load_difficulty_metadata(self, train_data, valid_data, test_data) -> None:
+        if self.difficulty_mode == "original":
+            return
+        if not self.difficulty_results_dir:
+            logger.warning(
+                "[ConcatRetrievalRA] difficulty_results_dir is not provided; disabling difficulty gating"
+            )
+            return
+
+        prefix_map = {"train": "train", "valid": "val", "test": "test"}
+        datasets = {"train": train_data, "valid": valid_data, "test": test_data}
+        split_lengths = {
+            split: (len(ds) if ds is not None and hasattr(ds, "__len__") else None)
+            for split, ds in datasets.items()
+        }
+        raw_entries: Dict[str, Dict[str, Optional[np.ndarray]]] = {}
+        mae_values_all: List[np.ndarray] = []
+        mse_values_all: List[np.ndarray] = []
+
+        for split, prefix in prefix_map.items():
+            diff_path = os.path.join(self.difficulty_results_dir, f"{prefix}_difficulty.npy")
+            if not os.path.exists(diff_path):
+                logger.warning(
+                    f"[ConcatRetrievalRA] Missing difficulty file for split {split}: {diff_path}"
+                )
+                continue
+
+            diff_arr = np.load(diff_path, allow_pickle=False)
+            idx_path = os.path.join(self.difficulty_results_dir, f"{prefix}_indices.npy")
+            idx_arr = None
+            if os.path.exists(idx_path):
+                idx_arr = np.load(idx_path, allow_pickle=False)
+
+            mae_vals, mse_vals = self._extract_metric_columns(diff_arr, idx_arr)
+            if mae_vals is None and mse_vals is None:
+                logger.warning(
+                    f"[ConcatRetrievalRA] Difficulty file for split {split} lacks usable metrics"
+                )
+                continue
+
+            raw_entries[split] = {"indices": idx_arr, "mae": mae_vals, "mse": mse_vals}
+            if mae_vals is not None:
+                mae_values_all.append(mae_vals)
+            if mse_vals is not None:
+                mse_values_all.append(mse_vals)
+
+        if not raw_entries:
+            logger.warning(
+                "[ConcatRetrievalRA] No difficulty metadata loaded; gating will behave like original mode"
+            )
+            return
+
+        if mae_values_all:
+            mae_concat = np.concatenate(mae_values_all).astype(np.float64)
+            mae_min = float(mae_concat.min())
+            mae_max = float(mae_concat.max())
+            if mae_max - mae_min < self.normalize_eps:
+                mae_max = mae_min + self.normalize_eps
+            self._difficulty_stats["mae"] = (mae_min, mae_max)
+
+        if mse_values_all:
+            mse_concat = np.concatenate(mse_values_all).astype(np.float64)
+            mse_min = float(mse_concat.min())
+            mse_max = float(mse_concat.max())
+            if mse_max - mse_min < self.normalize_eps:
+                mse_max = mse_min + self.normalize_eps
+            self._difficulty_stats["mse"] = (mse_min, mse_max)
+
+        loaded = []
+        for split, payload in raw_entries.items():
+            difficulty_values = self._convert_metrics_to_difficulty(
+                payload.get("mae"), payload.get("mse")
+            )
+            if difficulty_values is None:
+                continue
+            vector = self._build_difficulty_vector(
+                payload.get("indices"),
+                difficulty_values,
+                target_size=split_lengths.get(split),
+            )
+            if vector is None or vector.size == 0:
+                continue
+            self.sample_difficulty[split] = torch.from_numpy(vector)
+            loaded.append(split)
+
+        if loaded:
+            logger.info(
+                "[ConcatRetrievalRA] Loaded difficulty metadata for splits: "
+                + ", ".join(sorted(loaded))
+            )
+
+    def _fetch_batch_difficulty(
+        self, index: torch.Tensor, mode: str, device: torch.device
+    ) -> Optional[torch.Tensor]:
+        if self.difficulty_mode == "original":
+            return None
+        lookup = self.sample_difficulty.get(mode)
+        if lookup is None or lookup.numel() == 0:
+            return None
+        max_idx = lookup.numel() - 1
+        idx_cpu = index.detach().cpu().clamp(min=0, max=max_idx).long()
+        difficulty = lookup[idx_cpu]
+        return difficulty.to(device=device)
+
+    def _compute_difficulty_gate(
+        self, difficulty_values: Optional[torch.Tensor], batch_size: int, device: torch.device
+    ) -> torch.Tensor:
+        if (
+            self.difficulty_mode == "original"
+            or difficulty_values is None
+            or difficulty_values.numel() == 0
+        ):
+            return torch.ones(batch_size, 1, 1, device=device)
+
+        values = difficulty_values.view(batch_size, 1, 1)
+        if self.difficulty_mode == "difficulty-hard-gate":
+            mask = (values >= self.hard_gate_threshold).float()
+            gate = mask * self.hard_gate_high_scale + (1.0 - mask) * self.hard_gate_low_scale
+            return gate
+
+        if self.soft_gate_mlp is None:
+            raise RuntimeError("difficulty-soft-gate requires soft_gate_mlp to be initialized")
+        logits = self.soft_gate_mlp(values.view(batch_size, 1))
+        return torch.sigmoid(logits).view(batch_size, 1, 1)
 
     # -----------------------------
     # Dataset preparation
@@ -252,6 +510,8 @@ class Model(nn.Module):
             f"[ConcatRetrievalRA] Train Corpus values: {self.kb_dict['train']['values'].shape}"
         )
 
+        self._load_difficulty_metadata(train_data, valid_data, test_data)
+
         self._prepared = True
 
     # -----------------------------
@@ -299,6 +559,10 @@ class Model(nn.Module):
                 )
             global_mean = self.global_mean.to(device)
             global_std = self.global_std.to(device)
+
+        batch_difficulty = self._fetch_batch_difficulty(index, mode, device)
+        gate = self._compute_difficulty_gate(batch_difficulty, B, device)
+        gate_vector = gate.view(B, 1)
 
         nn_store = self.retrieval_dict.get(mode, {}).get("nn_time_idx", None)
         if nn_store is None:
@@ -376,6 +640,9 @@ class Model(nn.Module):
                 nbr_hist = (nbr_hist - g_mean) / g_std
                 nbr_fut = (nbr_fut - g_mean) / g_std
                 cur_hist = (cur_hist - mean_c) / std_c
+
+            nbr_hist = nbr_hist * gate_vector
+            nbr_fut = nbr_fut * gate_vector
 
             concat_segments = []
             for segment_name in self._SCHEME_SEGMENTS[self.concat_scheme]:
