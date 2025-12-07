@@ -14,6 +14,7 @@ from utils.dtw_metric import dtw,accelerated_dtw
 from utils.augmentation import run_augmentation,run_augmentation_single
 import logging
 import sys
+from types import SimpleNamespace
 
 logger = logging.getLogger(__name__)
 # Models that use retrieval/memory precomputation and custom forward signature
@@ -98,8 +99,78 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         except Exception:
             pass
 
+    def _resolve_checkpoint_path(self) -> str:
+        """Return normalized checkpoint path when init/eval checkpoints are requested."""
+        init_ckpt = (getattr(self.args, 'init_checkpoint', '') or '').strip()
+        if init_ckpt:
+            resolved = os.path.abspath(os.path.expanduser(init_ckpt))
+        elif getattr(self.args, 'is_training', 1) == 0:
+            eval_ckpt = (getattr(self.args, 'eval_checkpoint', '') or '').strip()
+            resolved = os.path.abspath(os.path.expanduser(eval_ckpt)) if eval_ckpt else ''
+        else:
+            resolved = ''
+
+        if not resolved:
+            return ''
+        if not os.path.isfile(resolved):
+            raise FileNotFoundError(f"Checkpoint file not found: {resolved}")
+
+        # Persist normalized path for downstream consumers
+        setattr(self.args, 'init_checkpoint', resolved)
+        return resolved
+
+    def _build_model_from_checkpoint(self, ckpt_path: str) -> nn.Module:
+        try:
+            checkpoint_obj = torch.load(ckpt_path, map_location='cpu')
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load checkpoint '{ckpt_path}': {exc}") from exc
+
+        state_dict = (
+            checkpoint_obj.get('state_dict')
+            if isinstance(checkpoint_obj, dict) and 'state_dict' in checkpoint_obj
+            else checkpoint_obj
+        )
+
+        meta_model = checkpoint_obj.get('model_name') if isinstance(checkpoint_obj, dict) else None
+        init_args = checkpoint_obj.get('init_args') if isinstance(checkpoint_obj, dict) else None
+
+        target_model = meta_model or self.args.model
+        if target_model not in self.model_dict:
+            raise KeyError(f"Unknown model '{target_model}' from checkpoint; available: {list(self.model_dict.keys())}")
+
+        if init_args:
+            model_args = SimpleNamespace(**init_args)
+        else:
+            model_args = self.args
+
+        model_cls = self.model_dict[target_model]
+        model = model_cls.Model(model_args).float()
+
+        try:
+            model.load_state_dict(state_dict)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Checkpoint weights from '{ckpt_path}' are incompatible with model '{target_model}'"
+            ) from exc
+
+        info_msg = f"Loaded checkpoint weights from {ckpt_path}"
+        if meta_model and meta_model != self.args.model:
+            info_msg += f" (ckpt model={meta_model}, cli model={self.args.model})"
+        print(info_msg)
+
+        self.ckpt_meta = {
+            'model_name': meta_model,
+            'init_args': init_args,
+        } if meta_model and init_args else None
+
+        return model
+
     def _build_model(self):
-        model = self.model_dict[self.args.model].Model(self.args).float()
+        ckpt_path = self._resolve_checkpoint_path()
+        if ckpt_path:
+            model = self._build_model_from_checkpoint(ckpt_path)
+        else:
+            model = self.model_dict[self.args.model].Model(self.args).float()
 
         if self.args.use_multi_gpu and self.args.use_gpu:
             model = nn.DataParallel(model, device_ids=self.args.device_ids)
@@ -118,7 +189,6 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         backend = model.module if isinstance(model, nn.DataParallel) else model
         if hasattr(backend, 'prepare_dataset') and callable(getattr(backend, 'prepare_dataset')):
             backend.prepare_dataset(self.train_data, self.vali_data, self.test_data)
-
 
         return model
 
@@ -349,6 +419,10 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         vali_loader = getattr(self, 'vali_loader', None)
         if vali_data is None or vali_loader is None:
             vali_data, vali_loader = self._get_data(flag='val')
+        train_data = getattr(self, 'train_data', None)
+        train_loader = getattr(self, 'train_loader', None)
+        if train_data is None or train_loader is None:
+            train_data, train_loader = self._get_data(flag='train')
         # Always determine EXP_DIR and setup logger for test
         exp_dir = self.args.log_dir if getattr(self.args, 'log_dir', '') else os.path.join(self.args.log_root, setting)
         if not os.path.exists(exp_dir):
@@ -378,7 +452,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             log_shapes=False,
             capture_neighbors=False,
         ):
-            preds, trues = [], []
+            preds, trues, inputs = [], [], []
             neighbor_hists, neighbor_futs = [], []
             collected_indices = []
             self.model.eval()
@@ -417,16 +491,22 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                     batch_y = batch_y[:, -self.args.pred_len:, :].to(self.device)
                     outputs = outputs.detach().cpu().numpy()
                     batch_y = batch_y.detach().cpu().numpy()
+                    input_x = batch_x.detach().cpu().numpy()
                     if data_obj.scale and self.args.inverse:
                         shape = outputs.shape
                         outputs = data_obj.inverse_transform(outputs.reshape(shape[0] * shape[1], -1)).reshape(shape)
                         batch_y = data_obj.inverse_transform(batch_y.reshape(shape[0] * shape[1], -1)).reshape(shape)
+                        input_shape = input_x.shape
+                        input_x = data_obj.inverse_transform(input_x.reshape(input_shape[0] * input_shape[1], -1)).reshape(input_shape)
 
                     outputs = outputs[:, :, f_dim:]
                     batch_y = batch_y[:, :, f_dim:]
+                    input_x = input_x[:, :, f_dim:]
 
                     preds.append(outputs)
                     trues.append(batch_y)
+                    inputs.append(input_x)
+
                     # Keep track of dataset indices for downstream analysis/debugging
                     if index is not None:
                         if torch.is_tensor(index):
@@ -445,12 +525,14 @@ class Exp_Long_Term_Forecast(Exp_Basic):
 
             preds = np.concatenate(preds, axis=0)
             trues = np.concatenate(trues, axis=0)
+            inputs = np.concatenate(inputs, axis=0)
             if log_shapes:
-                print(f'{mode} shape:', preds.shape, trues.shape)
+                print(f'{mode} shape:', preds.shape, trues.shape, inputs.shape)
             preds = preds.reshape(-1, preds.shape[-2], preds.shape[-1])
             trues = trues.reshape(-1, trues.shape[-2], trues.shape[-1])
+            inputs = inputs.reshape(-1, inputs.shape[-2], inputs.shape[-1])
             if log_shapes:
-                print(f'{mode} shape:', preds.shape, trues.shape)
+                print(f'{mode} shape:', preds.shape, trues.shape, inputs.shape)
             if capture_neighbors and neighbor_hists and neighbor_futs:
                 neighbor_hists = np.concatenate(neighbor_hists, axis=0)
                 neighbor_futs = np.concatenate(neighbor_futs, axis=0)
@@ -461,9 +543,14 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 indices = np.concatenate(collected_indices, axis=0)
             else:
                 indices = np.array([], dtype=np.int64)
-            return preds, trues, neighbor_hists, neighbor_futs, indices
+            return preds, trues, inputs, neighbor_hists, neighbor_futs, indices
 
-        test_preds, test_trues, test_neighbor_hist, test_neighbor_fut, test_indices = _collect_predictions(
+        # result save
+        folder_path = os.path.join(exp_dir, 'results') + '/'
+        if not os.path.exists(folder_path):
+            os.makedirs(folder_path)
+
+        test_preds, test_trues, test_inputs, test_neighbor_hist, test_neighbor_fut, test_indices = _collect_predictions(
             test_data,
             test_loader,
             mode='test',
@@ -472,7 +559,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             log_shapes=True,
             capture_neighbors=(self.args.model in RETRIEVAL_MODELS),
         )
-        vali_preds, vali_trues, _, _, vali_indices = _collect_predictions(
+        vali_preds, vali_trues, vali_inputs, _, _, vali_indices = _collect_predictions(
             vali_data,
             vali_loader,
             mode='valid',
@@ -481,11 +568,15 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             log_shapes=False,
             capture_neighbors=False,
         )
-
-        # result save
-        folder_path = os.path.join(exp_dir, 'results') + '/'
-        if not os.path.exists(folder_path):
-            os.makedirs(folder_path)
+        train_preds, train_trues, train_inputs, _, _, train_indices = _collect_predictions(
+            train_data,
+            train_loader,
+            mode='train',
+            save_visuals=False,
+            visual_dir=None,
+            log_shapes=False,
+            capture_neighbors=False,
+        )
         
         # dtw calculation
         if self.args.use_dtw:
@@ -501,15 +592,16 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             dtw = np.array(dtw_list).mean()
         else:
             dtw = -999
-            
 
         test_mae, test_mse, test_rmse, test_mape, test_mspe = metric(test_preds, test_trues)
         val_mae, val_mse, val_rmse, val_mape, val_mspe = metric(vali_preds, vali_trues)
+        train_mae, train_mse, train_rmse, train_mape, train_mspe = metric(train_preds, train_trues)
+        print('Train -> mse:{}, mae:{}'.format(train_mse, train_mae))
         print('Validation -> mse:{}, mae:{}'.format(val_mse, val_mae))
         print('Test -> mse:{}, mae:{}, dtw:{}'.format(test_mse, test_mae, dtw))
         f = open("result_long_term_forecast.txt", 'a')
         f.write(setting + "  \n")
-        f.write('val_mse:{}, val_mae:{} | test_mse:{}, test_mae:{}, dtw:{}'.format(val_mse, val_mae, test_mse, test_mae, dtw))
+        f.write('train_mse:{}, train_mae:{} | val_mse:{}, val_mae:{} | test_mse:{}, test_mae:{}, dtw:{}'.format(train_mse, train_mae, val_mse, val_mae, test_mse, test_mae, dtw))
         f.write('\n')
         f.write('\n')
         f.close()
@@ -517,21 +609,31 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         np.save(folder_path + 'test_metrics.npy', np.array([test_mae, test_mse, test_rmse, test_mape, test_mspe]))
         np.save(folder_path + 'test_pred.npy', test_preds)
         np.save(folder_path + 'test_true.npy', test_trues)
+        # np.save(folder_path + 'test_input.npy', test_inputs)
         np.save(folder_path + 'test_indices.npy', test_indices)
-        # todo: save neighbor sequences if needed
-        np.save(os.path.join(folder_path, 'val_metrics.npy'), np.array([val_mae, val_mse, val_rmse, val_mape, val_mspe]))
-        np.save(os.path.join(folder_path, 'val_indices.npy'), vali_indices)
         if test_neighbor_hist is not None and test_neighbor_fut is not None:
             np.save(os.path.join(folder_path, 'test_neighbor_hist.npy'), test_neighbor_hist)
             np.save(os.path.join(folder_path, 'test_neighbor_fut.npy'), test_neighbor_fut)
 
+        np.save(os.path.join(folder_path, 'val_metrics.npy'), np.array([val_mae, val_mse, val_rmse, val_mape, val_mspe]))
+        np.save(os.path.join(folder_path, 'val_pred.npy'), vali_preds)
+        np.save(os.path.join(folder_path, 'val_true.npy'), vali_trues)
+        # np.save(os.path.join(folder_path, 'val_input.npy'), vali_inputs)
+        np.save(os.path.join(folder_path, 'val_indices.npy'), vali_indices)
+
+        np.save(os.path.join(folder_path, 'train_metrics.npy'), np.array([train_mae, train_mse, train_rmse, train_mape, train_mspe]))
+        np.save(os.path.join(folder_path, 'train_pred.npy'), train_preds)
+        np.save(os.path.join(folder_path, 'train_true.npy'), train_trues)
+        # np.save(os.path.join(folder_path, 'train_input.npy'), train_inputs)
+        np.save(os.path.join(folder_path, 'train_indices.npy'), train_indices)
+
+
         logger.info(
             f"Dataset: {self.args.data}, Model: {self.args.model}, Seq_len: {self.args.seq_len}, Pred_len: {self.args.pred_len}, "
-            f"Val MSE: {val_mse:.4f}, Val MAE: {val_mae:.4f}, Test MSE: {test_mse:.4f}, Test MAE: {test_mae:.4f}"
+            f"Train MSE: {train_mse:.4f}, Train MAE: {train_mae:.4f}, Val MSE: {val_mse:.4f}, Val MAE: {val_mae:.4f}, Test MSE: {test_mse:.4f}, Test MAE: {test_mae:.4f}"
         )
 
         # Close tee
         self._close_tee()
             
-
         return

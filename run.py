@@ -651,6 +651,12 @@ def build_arg_parser(add_help=True):
         default="",
         help="Path to checkpoint for evaluation-only runs (requires --is_training 0)",
     )
+    parser.add_argument(
+        "--init_checkpoint",
+        type=str,
+        default="",
+        help="Checkpoint path used to initialize model weights before training/evaluation",
+    )
 
     # --- GPU / device selection ---
     parser.add_argument("--use_gpu", type=bool, default=True, help="use gpu")
@@ -859,6 +865,8 @@ if __name__ == "__main__":
                 candidate_dir = os.path.dirname(candidate_dir)
             args.log_dir = candidate_dir
 
+        args.eval_checkpoint = ckpt_path
+
         ii = 0
         setting = "{}_{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_{}".format(
             args.task_name,
@@ -881,25 +889,7 @@ if __name__ == "__main__":
             args.embed,
             ii,
         )
-
         exp = Exp(args)
-        try:
-            checkpoint_obj = torch.load(ckpt_path, map_location=args.device)
-        except Exception as exc:
-            raise SystemExit(f"Failed to load checkpoint from {ckpt_path}: {exc}")
-
-        state_dict = (
-            checkpoint_obj["state_dict"]
-            if isinstance(checkpoint_obj, dict) and "state_dict" in checkpoint_obj
-            else checkpoint_obj
-        )
-        try:
-            exp.model.load_state_dict(state_dict)
-        except Exception as exc:
-            raise SystemExit(
-                f"Checkpoint state dict is incompatible with the current model: {exc}"
-            )
-        print(f"Loaded checkpoint: {ckpt_path}")
 
         print(">>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<".format(setting))
         exp.test(setting, test=0)

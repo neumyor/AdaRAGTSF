@@ -79,7 +79,7 @@ def print_args(args):
         ('Patience:', 'patience', 'Learning Rate:', 'learning_rate'),
         ('Description:', 'des', 'Loss:', 'loss'),
         ('Lradj:', 'lradj', 'Use AMP:', 'use_amp'),
-        ('Eval Checkpoint:', 'eval_checkpoint', '', ''),
+        ('Init Checkpoint:', 'init_checkpoint', 'Eval Checkpoint:', 'eval_checkpoint'),
     ])
 
     _print_section('GPU / Device', [
