@@ -189,7 +189,9 @@ class Model(nn.Module):
             "valid": None,
             "test": None,
         }
-        self._difficulty_stats: Dict[str, Tuple[float, float]] = {}
+        self.difficulty_file_suffix: str = str(
+            getattr(configs, "difficulty_file_suffix", "difficulty_normalized")
+        )
 
         self._prepared: bool = False
 
@@ -227,56 +229,6 @@ class Model(nn.Module):
     # -----------------------------
     # Difficulty helpers
     # -----------------------------
-    def _extract_metric_columns(
-        self, diff_array: np.ndarray, indices: Optional[np.ndarray]
-    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        arr = np.asarray(diff_array)
-        if arr.ndim == 1:
-            return arr.astype(np.float64), None
-
-        # Treat the first non-index column as MAE and the optional second as MSE
-        metrics_cols: List[np.ndarray] = []
-        for col_idx in range(arr.shape[1]):
-            col = arr[:, col_idx]
-            if (
-                indices is not None
-                and indices.shape == col.shape
-                and np.array_equal(col.astype(np.int64), indices.astype(np.int64))
-            ):
-                continue
-            metrics_cols.append(col.astype(np.float64))
-
-        if not metrics_cols:
-            metrics_cols.append(arr[:, 0].astype(np.float64))
-
-        mae_vals = metrics_cols[0]
-        mse_vals = metrics_cols[1] if len(metrics_cols) > 1 else None
-        return mae_vals, mse_vals
-
-    def _normalize_metric(self, values: Optional[np.ndarray], stats_key: str) -> Optional[np.ndarray]:
-        if values is None:
-            return None
-        stats = self._difficulty_stats.get(stats_key)
-        if not stats:
-            return None
-        min_val, max_val = stats
-        denom = max(max_val - min_val, self.normalize_eps)
-        normalized = (values - min_val) / denom
-        return np.clip(normalized, 0.0, 1.0)
-
-    def _convert_metrics_to_difficulty(
-        self, mae_vals: Optional[np.ndarray], mse_vals: Optional[np.ndarray]
-    ) -> Optional[np.ndarray]:
-        mae_norm = self._normalize_metric(mae_vals, "mae")
-        mse_norm = self._normalize_metric(mse_vals, "mse")
-        if mae_norm is None and mse_norm is None:
-            return None
-        if mae_norm is None:
-            return mse_norm
-        if mse_norm is None:
-            return mae_norm
-        return 0.5 * (mae_norm + mse_norm)
-
     def _build_difficulty_vector(
         self,
         indices: Optional[np.ndarray],
@@ -312,7 +264,9 @@ class Model(nn.Module):
         return vector
 
     def _load_difficulty_metadata(self, train_data, valid_data, test_data) -> None:
+        logger.info("[ConcatRetrievalRA] Starting difficulty metadata loading...")
         if self.difficulty_mode == "original":
+            logger.info("[ConcatRetrievalRA] Difficulty mode is 'original'; skipping metadata loading.")
             return
         if not self.difficulty_results_dir:
             logger.warning(
@@ -320,86 +274,64 @@ class Model(nn.Module):
             )
             return
 
+        logger.info(
+            f"[ConcatRetrievalRA] Using difficulty results directory: {self.difficulty_results_dir}"
+        )
         prefix_map = {"train": "train", "valid": "val", "test": "test"}
         datasets = {"train": train_data, "valid": valid_data, "test": test_data}
         split_lengths = {
             split: (len(ds) if ds is not None and hasattr(ds, "__len__") else None)
             for split, ds in datasets.items()
         }
-        raw_entries: Dict[str, Dict[str, Optional[np.ndarray]]] = {}
-        mae_values_all: List[np.ndarray] = []
-        mse_values_all: List[np.ndarray] = []
+        logger.info(f"[ConcatRetrievalRA] Split lengths: {split_lengths}")
 
+        suffix = self.difficulty_file_suffix or "difficulty_normalized"
+        loaded: List[str] = []
         for split, prefix in prefix_map.items():
-            diff_path = os.path.join(self.difficulty_results_dir, f"{prefix}_difficulty.npy")
+            diff_path = os.path.join(
+                self.difficulty_results_dir, f"{prefix}_{suffix}.npy"
+            )
             if not os.path.exists(diff_path):
                 logger.warning(
-                    f"[ConcatRetrievalRA] Missing difficulty file for split {split}: {diff_path}"
+                    f"[ConcatRetrievalRA] Missing normalized difficulty file for split {split}: {diff_path}"
                 )
                 continue
 
             diff_arr = np.load(diff_path, allow_pickle=False)
-            idx_path = os.path.join(self.difficulty_results_dir, f"{prefix}_indices.npy")
-            idx_arr = None
-            if os.path.exists(idx_path):
-                idx_arr = np.load(idx_path, allow_pickle=False)
-
-            mae_vals, mse_vals = self._extract_metric_columns(diff_arr, idx_arr)
-            if mae_vals is None and mse_vals is None:
+            if diff_arr.ndim != 2 or diff_arr.shape[1] < 2:
                 logger.warning(
-                    f"[ConcatRetrievalRA] Difficulty file for split {split} lacks usable metrics"
+                    f"[ConcatRetrievalRA] Difficulty file for split {split} must have at least two columns (index + value)."
                 )
                 continue
 
-            raw_entries[split] = {"indices": idx_arr, "mae": mae_vals, "mse": mse_vals}
-            if mae_vals is not None:
-                mae_values_all.append(mae_vals)
-            if mse_vals is not None:
-                mse_values_all.append(mse_vals)
+            idx_arr = diff_arr[:, 0].astype(np.int64, copy=False)
+            values = diff_arr[:, 1].astype(np.float32, copy=False)
+            if np.any(values < -self.normalize_eps) or np.any(values > 1.0 + self.normalize_eps):
+                logger.warning(
+                    f"[ConcatRetrievalRA] Difficulty values for split {split} fall outside [0, 1]; they will be clipped."
+                )
+            values = np.clip(values, 0.0, 1.0)
 
-        if not raw_entries:
-            logger.warning(
-                "[ConcatRetrievalRA] No difficulty metadata loaded; gating will behave like original mode"
-            )
-            return
-
-        if mae_values_all:
-            mae_concat = np.concatenate(mae_values_all).astype(np.float64)
-            mae_min = float(mae_concat.min())
-            mae_max = float(mae_concat.max())
-            if mae_max - mae_min < self.normalize_eps:
-                mae_max = mae_min + self.normalize_eps
-            self._difficulty_stats["mae"] = (mae_min, mae_max)
-
-        if mse_values_all:
-            mse_concat = np.concatenate(mse_values_all).astype(np.float64)
-            mse_min = float(mse_concat.min())
-            mse_max = float(mse_concat.max())
-            if mse_max - mse_min < self.normalize_eps:
-                mse_max = mse_min + self.normalize_eps
-            self._difficulty_stats["mse"] = (mse_min, mse_max)
-
-        loaded = []
-        for split, payload in raw_entries.items():
-            difficulty_values = self._convert_metrics_to_difficulty(
-                payload.get("mae"), payload.get("mse")
-            )
-            if difficulty_values is None:
-                continue
             vector = self._build_difficulty_vector(
-                payload.get("indices"),
-                difficulty_values,
+                idx_arr,
+                values,
                 target_size=split_lengths.get(split),
             )
             if vector is None or vector.size == 0:
+                logger.warning(
+                    f"[ConcatRetrievalRA] Failed to build difficulty vector for split {split}"
+                )
                 continue
+
             self.sample_difficulty[split] = torch.from_numpy(vector)
             loaded.append(split)
-
-        if loaded:
             logger.info(
-                "[ConcatRetrievalRA] Loaded difficulty metadata for splits: "
-                + ", ".join(sorted(loaded))
+                f"[ConcatRetrievalRA] Loaded normalized difficulty for split {split}: size {vector.shape}"
+            )
+
+        if not loaded:
+            logger.warning(
+                "[ConcatRetrievalRA] No normalized difficulty files were loaded; gating will behave like original mode"
             )
 
     def _fetch_batch_difficulty(
@@ -434,6 +366,7 @@ class Model(nn.Module):
         if self.soft_gate_mlp is None:
             raise RuntimeError("difficulty-soft-gate requires soft_gate_mlp to be initialized")
         logits = self.soft_gate_mlp(values.view(batch_size, 1))
+        
         return torch.sigmoid(logits).view(batch_size, 1, 1)
 
     # -----------------------------

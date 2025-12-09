@@ -5,15 +5,15 @@
 
 set -euo pipefail
 
-SEQ_LENS=(192 336)
+SEQ_LENS=(192)
 NORM_MODES=(local_revin)
-DIFFICULTY_MODES=(original difficulty-hard-gate difficulty-soft-gate)
+DIFFICULTY_MODES=(difficulty-hard-gate)
 
 # Update this path if you generated difficulty npy files elsewhere.
-DIFFICULTY_RESULTS_DIR="./logs/long_term_forecast_13-57-49_PhaseFormer_custom_PhaseFormer_traffic_192_96_ftM_sl192_ll48_pl96_dm16_nh2_el2_dl1_df32_expand2_dc4_fc1_ebtimeF_0/results"
+DIFFICULTY_RESULTS_DIR="/home/niuyiming/RAFLib/logs/traffic_192_96"
 
 # Hyperparameters for the gates
-HARD_GATE_THRESHOLD=0.7
+HARD_GATE_THRESHOLD=0.3
 HARD_GATE_LOW_SCALE=0.0
 HARD_GATE_HIGH_SCALE=1.0
 SOFT_GATE_HIDDEN_DIM=16
@@ -45,7 +45,7 @@ for SEQ_LEN in "${SEQ_LENS[@]}"; do
                 --predictor_hidden 32
                 --phase_num_routers 4
                 --phase_attn_heads 4
-                --train_epochs 10
+                --train_epochs 20
                 --batch_size 32
                 --learning_rate 0.001
                 --concat_norm_mode "${NORM_MODE}"
@@ -56,6 +56,7 @@ for SEQ_LEN in "${SEQ_LENS[@]}"; do
             if [[ "${DIFF_MODE}" != "original" ]]; then
                 EXTRA_ARGS+=(
                     --difficulty_results_dir "${DIFFICULTY_RESULTS_DIR}"
+                    --difficulty_file_suffix "phaseformer_difficulty"
                     --default_difficulty_value "${DEFAULT_DIFFICULTY_VALUE}"
                 )
             fi
@@ -72,7 +73,7 @@ for SEQ_LEN in "${SEQ_LENS[@]}"; do
                 )
             fi
 
-            OUTPUT_DES="ConcatRetrievalRA_traffic_${SEQ_LEN}_96_${NORM_MODE}_${DIFF_MODE}"
+            OUTPUT_DES="ConcatRetrievalRA_traffic_${SEQ_LEN}_96_${NORM_MODE}_${DIFF_MODE}_${HARD_GATE_THRESHOLD}"
 
             "${COMMON_ARGS[@]}" \
                 "${EXTRA_ARGS[@]}" \

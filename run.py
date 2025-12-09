@@ -128,6 +128,79 @@ def _add_model_specific_arguments(parser):
                     help="Normalization on concatenated inputs for ConcatRetrievalRA: ['none', 'local_revin', 'global_revin']",
                 ),
             ),
+            dict(
+                name="hidden_dim",
+                kwargs=dict(
+                    type=int,
+                    default=128,
+                    help="Hidden dimension for ConcatRetrievalRA",
+                ),
+            ),
+            dict(
+                name="normalize_eps",
+                kwargs=dict(
+                    type=float,
+                    default=1e-6,
+                    help="Epsilon for normalization in ConcatRetrievalRA",
+                ),
+            ),
+            dict(
+                name="difficulty_mode",
+                kwargs=dict(
+                    type=str,
+                    default="original",
+                    choices=["original", "difficulty-hard-gate", "difficulty-soft-gate"],
+                    help="Difficulty gating mode for ConcatRetrievalRA",
+                ),
+            ),
+            dict(
+                name="difficulty_results_dir",
+                kwargs=dict(
+                    type=str,
+                    default=None,
+                    help="Directory for difficulty results in ConcatRetrievalRA",
+                ),
+            ),
+            dict(
+                name="default_difficulty_value",
+                kwargs=dict(
+                    type=float,
+                    default=0.0,
+                    help="Default difficulty value for ConcatRetrievalRA",
+                ),
+            ),
+            dict(
+                name="hard_gate_threshold",
+                kwargs=dict(
+                    type=float,
+                    default=0.7,
+                    help="Hard gate threshold for ConcatRetrievalRA",
+                ),
+            ),
+            dict(
+                name="hard_gate_low_scale",
+                kwargs=dict(
+                    type=float,
+                    default=0.0,
+                    help="Hard gate low scale for ConcatRetrievalRA",
+                ),
+            ),
+            dict(
+                name="hard_gate_high_scale",
+                kwargs=dict(
+                    type=float,
+                    default=1.0,
+                    help="Hard gate high scale for ConcatRetrievalRA",
+                ),
+            ),
+            dict(
+                name="soft_gate_hidden_dim",
+                kwargs=dict(
+                    type=int,
+                    default=16,
+                    help="Soft gate hidden dimension for ConcatRetrievalRA",
+                ),
+            ),
         ],
     )
 
@@ -418,23 +491,110 @@ def _add_model_specific_arguments(parser):
                 ),
             ),
             dict(
-                name="kb_stride",
+                name="gate_hidden_dim",
+                kwargs=dict(type=int, default=128, help="Hidden size of gate MLP"),
+            )
+        ],
+    )
+
+    register_group(
+        "Titans",
+        "titans",
+        [
+            dict(
+                name="titans_depth",
                 kwargs=dict(
                     type=int,
-                    default=4,
-                    help="Stride for downsampling train corpus used for retrieval",
+                    default=3,
+                    help="Number of stacked Titans blocks in the backbone",
                 ),
             ),
             dict(
-                name="gate_hidden_dim",
-                kwargs=dict(type=int, default=128, help="Hidden size of gate MLP"),
-            ),
-            dict(
-                name="max_encode_batch",
+                name="titans_mem_chunk",
                 kwargs=dict(
                     type=int,
-                    default=2048,
-                    help="Max batch size per encode pass to limit peak memory",
+                    default=16,
+                    help="Chunk size used when NeuralMemory stores updates (smaller -> more chunks, more memory)",
+                ),
+            ),
+            dict(
+                name="titans_mem_heads",
+                kwargs=dict(
+                    type=int,
+                    default=1,
+                    help="Number of heads inside NeuralMemory (controls per-head weight copies)",
+                ),
+            ),
+            dict(
+                name="titans_mem_max_lr",
+                kwargs=dict(
+                    type=float,
+                    default=1e-2,
+                    help="Maximum adaptive learning rate for NeuralMemory updates",
+                ),
+            ),
+            dict(
+                name="titans_mem_per_param_lr",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=False,
+                    help="Enable per-parameter LR modulation inside NeuralMemory; use --no-titans_mem_per_param_lr to disable",
+                ),
+            ),
+            dict(
+                name="titans_mem_use_momentum",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=True,
+                    help="Enable momentum accumulator in NeuralMemory; use --no-titans_mem_use_momentum to disable",
+                ),
+            ),
+            dict(
+                name="titans_mem_momentum_order",
+                kwargs=dict(
+                    type=int,
+                    default=1,
+                    help="Momentum order used by NeuralMemory (1 = first-order)",
+                ),
+            ),
+            dict(
+                name="titans_mem_num_kv",
+                kwargs=dict(
+                    type=int,
+                    default=1,
+                    help="How many key/value updates each token emits when writing to memory",
+                ),
+            ),
+            dict(
+                name="titans_mem_qkv_diff_views",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=False,
+                    help="Allow NeuralMemory Q/K/V projections to receive different residual streams",
+                ),
+            ),
+            dict(
+                name="titans_mem_weight_residual",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=False,
+                    help="Let memory weights inherit residuals from previous layers",
+                ),
+            ),
+            dict(
+                name="titans_mem_mlp_depth",
+                kwargs=dict(
+                    type=int,
+                    default=2,
+                    help="Depth of the internal NeuralMemory MLP",
+                ),
+            ),
+            dict(
+                name="titans_mem_mlp_expansion",
+                kwargs=dict(
+                    type=float,
+                    default=4.0,
+                    help="Expansion factor for the NeuralMemory MLP hidden dimension",
                 ),
             ),
         ],
@@ -581,6 +741,18 @@ def build_arg_parser(add_help=True):
         type=bool,
         default=False,
         help="whether retrieval on normalized vectors",
+    )
+    parser.add_argument(
+        "--kb_stride",
+        type=int,
+        default=4,
+        help="Stride for downsampling train corpus used for retrieval",
+    )
+    parser.add_argument(
+        "--max_encode_batch",
+        type=int,
+        default=2048,
+        help="Max batch size per encode pass to limit peak memory",
     )
     parser.add_argument(
         "--faiss_index",

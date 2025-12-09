@@ -400,13 +400,8 @@ class Model(nn.Module):
         # phase dimensions
         # Prefer hidden_dim; if provided, derive latent_dim = hidden_dim // period_len.
         # Otherwise, fall back to latent_dim and set hidden_dim = latent_dim * period_len.
-        if hasattr(configs, "hidden_dim"):
-            self.hidden_dim = int(getattr(configs, "hidden_dim"))
-            assert self.hidden_dim % self.period_len == 0, "hidden_dim must be divisible by period_len so that H = L*D"
-            self.latent_dim = self.hidden_dim // self.period_len
-        else:
-            self.latent_dim = int(getattr(configs, "latent_dim", 4))
-            self.hidden_dim = self.latent_dim * self.period_len
+        self.latent_dim = int(getattr(configs, "latent_dim", 4))
+        self.hidden_dim = self.latent_dim * self.period_len
         self.phase_encoder_hidden = getattr(configs, "phase_encoder_hidden", 16)
         self.predictor_hidden = getattr(configs, "predictor_hidden", 32)
 

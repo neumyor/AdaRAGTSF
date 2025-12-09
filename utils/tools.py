@@ -18,6 +18,7 @@ from models import TimeRAF
 from models import SimpleRA
 from models import FITS
 from models import TimeBase
+from models import Timba
 
 plt.switch_backend('agg')
 
@@ -184,6 +185,7 @@ def load_model_from_checkpoint(ckpt_path, device=None, strict=True, override_arg
         'SimpleRA': SimpleRA,
         'FITS': FITS,
         'TimeBase': TimeBase,
+        'Simba': Simba,
     }
 
     if model_name not in model_registry:
