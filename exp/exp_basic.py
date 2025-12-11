@@ -15,8 +15,9 @@ from models import TimeBase
 from models import PatchMLP
 from models import CycleNet
 from models import ConcatRetrievalRA
+from models import ConcatGateRA
 from models import Titans
-from models import Simba
+from models import Timba
 
 
 class Exp_Basic(object):
@@ -38,8 +39,9 @@ class Exp_Basic(object):
             'PatchMLP': PatchMLP,
             'CycleNet': CycleNet,
             'ConcatRetrievalRA': ConcatRetrievalRA,
+            'ConcatGateRA': ConcatGateRA,
             'Titans': Titans,
-            'Simba': Simba,
+            'Timba': Timba,
         }
 
         self.device = self._acquire_device()

@@ -1,23 +1,13 @@
 import os
 import sys
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 from torch import nn, Tensor
 import torch.nn.functional as F
 
-# Ensure the bundled titans-pytorch project is importable without requiring pip install
-_TITANS_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'titans-pytorch'))
-if os.path.isdir(_TITANS_ROOT) and _TITANS_ROOT not in sys.path:
-    sys.path.append(_TITANS_ROOT)
 
-try:
-    from titans_pytorch.neural_memory import NeuralMemory, NeuralMemState
-except ImportError as exc:  # pragma: no cover - helps early surfacing of missing submodule
-    raise ImportError(
-        "titans_pytorch is not available. Ensure submodule 'titans-pytorch' exists "
-        "within the repository or install it separately."
-    ) from exc
+from titans_pytorch.neural_memory import NeuralMemory, NeuralMemState
 
 
 class EinFFTText(nn.Module):
@@ -60,10 +50,19 @@ class TimbaBlock(nn.Module):
         self.einfft = EinFFTText(dim)
         self.fft_dropout = nn.Dropout(dropout)
 
-    def forward(self, x: Tensor, mem_state: NeuralMemState | None = None) -> Tuple[Tensor, NeuralMemState]:
+    def forward(
+        self,
+        x: Tensor,
+        mem_state: NeuralMemState | None = None,
+        detach_mem_state: bool = False,
+    ) -> Tuple[Tensor, NeuralMemState]:
         residual = x
         x = self.memory_norm(x)
-        x, mem_state = self.memory(x, state=mem_state)
+        x, mem_state = self.memory(
+            x,
+            state=mem_state,
+            detach_mem_state=detach_mem_state,
+        )
         x = self.memory_dropout(x)
         x = x + residual
 
@@ -179,8 +178,10 @@ class Model(nn.Module):
         x_mark_enc: Optional[Tensor] = None,
         x_dec: Optional[Tensor] = None,
         x_mark_dec: Optional[Tensor] = None,
-        mem_states: Optional[list] = None,
-    ) -> Tuple[Tensor, list]:
+        mem_cache: Optional[List[Optional[NeuralMemState]]] = None,
+        return_mem_cache: bool = False,
+        detach_mem_state: bool = False,
+    ) -> Tensor | Tuple[Tensor, List[NeuralMemState]]:
         x_combined = self._concat_inputs(x_enc, x_dec)
         norm_enc, mean, std = self._normalize(x_enc)
 
@@ -197,15 +198,28 @@ class Model(nn.Module):
             if pos is not None:
                 tokens = tokens + pos.to(tokens.dtype)
 
-        if mem_states is None:
-            mem_states = [None] * len(self.blocks)
+        if mem_cache is None:
+            mem_cache = [None] * len(self.blocks)
+        if len(mem_cache) < len(self.blocks):
+            mem_cache = list(mem_cache) + [None] * (len(self.blocks) - len(mem_cache))
+        elif len(mem_cache) > len(self.blocks):
+            mem_cache = mem_cache[: len(self.blocks)]
 
-        new_states = []
-        for block, state in zip(self.blocks, mem_states):
-            tokens, state = block(tokens, state)
-            new_states.append(state)
+        prev_states_iter = iter(mem_cache)
+        next_mem_cache: List[NeuralMemState] = []
+        for block in self.blocks:
+            prev_state = next(prev_states_iter, None)
+            tokens, state = block(
+                tokens,
+                prev_state,
+                detach_mem_state=detach_mem_state,
+            )
+            next_mem_cache.append(state)
 
         tokens = self.final_norm(tokens)
         pred_norm = self.out_proj(tokens[:, -self.pred_len :, :])
         pred = self._denormalize(pred_norm, mean, std)
-        return pred, new_states
+
+        if return_mem_cache:
+            return pred, next_mem_cache
+        return pred

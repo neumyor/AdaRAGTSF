@@ -185,7 +185,6 @@ def load_model_from_checkpoint(ckpt_path, device=None, strict=True, override_arg
         'SimpleRA': SimpleRA,
         'FITS': FITS,
         'TimeBase': TimeBase,
-        'Simba': Simba,
     }
 
     if model_name not in model_registry:

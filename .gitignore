@@ -10,6 +10,7 @@ old_logs/
 *results/
 result_*.txt
 cache/
+deprecated/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -27,6 +28,7 @@ dist/
 downloads/
 eggs/
 .eggs/
+.claude/
 lib/
 lib64/
 parts/

@@ -26,14 +26,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 import logging
 
-from retrieval.process import FaissRetrieval
 from retrieval.retrieval_builder import RetrievalBuilder
-from utils.tools import load_model_from_checkpoint
-from models.contract import EncoderDecoderModule
 from models.PhaseFormer import Model as BackboneModel
 
 logger = logging.getLogger(__name__)
-logger.setLevel(logging.INFO)
 logger.addHandler(logging.StreamHandler())
 logger.addHandler(logging.FileHandler("ConcatRetrievalRA.log"))
 
@@ -192,6 +188,9 @@ class Model(nn.Module):
         self.difficulty_file_suffix: str = str(
             getattr(configs, "difficulty_file_suffix", "difficulty_normalized")
         )
+        self.difficulty_dataset_label: Optional[str] = getattr(
+            configs, "difficulty_dataset_label", None
+        )
 
         self._prepared: bool = False
 
@@ -286,14 +285,32 @@ class Model(nn.Module):
         logger.info(f"[ConcatRetrievalRA] Split lengths: {split_lengths}")
 
         suffix = self.difficulty_file_suffix or "difficulty_normalized"
+        dataset_label = (self.difficulty_dataset_label or "").strip()
+
+        def _resolve_diff_path(prefix: str) -> Optional[str]:
+            name_candidates: List[str] = []
+            if dataset_label:
+                name_candidates.append(f"{dataset_label}_{prefix}_{suffix}.npy")
+            name_candidates.append(f"{prefix}_{suffix}.npy")
+            if dataset_label:
+                name_candidates.append(f"{prefix}_{dataset_label}_{suffix}.npy")
+
+            seen = set()
+            for filename in name_candidates:
+                if not filename or filename in seen:
+                    continue
+                seen.add(filename)
+                candidate = os.path.join(self.difficulty_results_dir, filename)
+                if os.path.exists(candidate):
+                    return candidate
+            return None
+
         loaded: List[str] = []
         for split, prefix in prefix_map.items():
-            diff_path = os.path.join(
-                self.difficulty_results_dir, f"{prefix}_{suffix}.npy"
-            )
-            if not os.path.exists(diff_path):
+            diff_path = _resolve_diff_path(prefix)
+            if not diff_path:
                 logger.warning(
-                    f"[ConcatRetrievalRA] Missing normalized difficulty file for split {split}: {diff_path}"
+                    f"[ConcatRetrievalRA] Missing normalized difficulty file for split {split}"
                 )
                 continue
 
@@ -326,7 +343,7 @@ class Model(nn.Module):
             self.sample_difficulty[split] = torch.from_numpy(vector)
             loaded.append(split)
             logger.info(
-                f"[ConcatRetrievalRA] Loaded normalized difficulty for split {split}: size {vector.shape}"
+                f"[ConcatRetrievalRA] Loaded normalized difficulty for split {split}: size {vector.shape} from {diff_path}"
             )
 
         if not loaded:

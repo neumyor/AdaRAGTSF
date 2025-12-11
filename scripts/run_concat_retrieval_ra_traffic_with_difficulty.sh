@@ -10,7 +10,7 @@ NORM_MODES=(local_revin)
 DIFFICULTY_MODES=(difficulty-hard-gate)
 
 # Update this path if you generated difficulty npy files elsewhere.
-DIFFICULTY_RESULTS_DIR="/home/niuyiming/RAFLib/logs/traffic_192_96"
+DIFFICULTY_RESULTS_DIR="logs/difficulty"
 
 # Hyperparameters for the gates
 HARD_GATE_THRESHOLD=0.3
@@ -45,7 +45,7 @@ for SEQ_LEN in "${SEQ_LENS[@]}"; do
                 --predictor_hidden 32
                 --phase_num_routers 4
                 --phase_attn_heads 4
-                --train_epochs 20
+                --train_epochs 10
                 --batch_size 32
                 --learning_rate 0.001
                 --concat_norm_mode "${NORM_MODE}"
@@ -57,6 +57,7 @@ for SEQ_LEN in "${SEQ_LENS[@]}"; do
                 EXTRA_ARGS+=(
                     --difficulty_results_dir "${DIFFICULTY_RESULTS_DIR}"
                     --difficulty_file_suffix "phaseformer_difficulty"
+                    --difficulty_dataset_label "Traffic"
                     --default_difficulty_value "${DEFAULT_DIFFICULTY_VALUE}"
                 )
             fi

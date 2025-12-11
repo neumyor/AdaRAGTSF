@@ -1,22 +1,11 @@
 import os
 import sys
-from typing import Dict
+from typing import Dict, List, Optional, Tuple
 
 import torch
 from torch import nn
+from titans_pytorch.neural_memory import NeuralMemory, NeuralMemState
 
-# Ensure the bundled titans-pytorch project is importable without requiring pip install
-_TITANS_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'titans-pytorch'))
-if os.path.isdir(_TITANS_ROOT) and _TITANS_ROOT not in sys.path:
-    sys.path.append(_TITANS_ROOT)
-
-try:
-    from titans_pytorch.neural_memory import NeuralMemory, NeuralMemState
-except ImportError as exc:  # pragma: no cover - helps early surfacing of missing submodule
-    raise ImportError(
-        "titans_pytorch is not available. Ensure submodule 'titans-pytorch' exists "
-        "within the repository or install it separately."
-    ) from exc
 
 
 class TitansBlock(nn.Module):
@@ -29,7 +18,12 @@ class TitansBlock(nn.Module):
         self.memory_dropout = nn.Dropout(dropout)
 
         self.attn_norm = nn.LayerNorm(dim)
-        self.attn = nn.MultiheadAttention(embed_dim=dim, num_heads=num_heads, dropout=dropout, batch_first=True)
+        self.attn = nn.MultiheadAttention(
+            embed_dim=dim,
+            num_heads=num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
         self.attn_dropout = nn.Dropout(dropout)
 
         self.ffn_norm = nn.LayerNorm(dim)
@@ -41,15 +35,34 @@ class TitansBlock(nn.Module):
             nn.Dropout(dropout),
         )
 
-    def forward(self, x: torch.Tensor, mem_state: NeuralMemState | None = None) -> tuple[torch.Tensor, NeuralMemState]:
+    def forward(
+        self,
+        x: torch.Tensor,
+        mem_state: Optional[NeuralMemState] = None,
+        detach_mem_state: bool = False,
+    ) -> Tuple[torch.Tensor, NeuralMemState]:
+        """
+        Args:
+            x: [B, N, D]
+            mem_state: 上一次该层的 NeuralMemState（可以为 None）
+            detach_mem_state: 若为 True，则在内部对返回的 state 做 detach，
+                              避免跨很多 step 的计算图累积（适合长序列推理）
+        """
+        # long-term memory 分支
         mem_in = self.memory_norm(x)
-        mem_out, mem_state = self.memory(mem_in, state=mem_state)
+        mem_out, mem_state = self.memory(
+            mem_in,
+            state=mem_state,
+            detach_mem_state=detach_mem_state,
+        )
         x = x + self.memory_dropout(mem_out)
 
+        # 短期记忆（MHA）
         attn_in = self.attn_norm(x)
         attn_out, _ = self.attn(attn_in, attn_in, attn_in, need_weights=False)
         x = x + self.attn_dropout(attn_out)
 
+        # FFN
         x = x + self.ffn(self.ffn_norm(x))
         return x, mem_state
 
@@ -115,13 +128,20 @@ class Model(nn.Module):
     def _denormalize(pred: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> torch.Tensor:
         shared = min(pred.size(-1), mean.size(-1))
         if shared > 0:
-            pred[..., :shared] = pred[..., :shared] * std[..., :shared] + mean[..., :shared]
+            pred[..., :shared] = pred[..., :shared] * std[..., :shared]
+            pred[..., :shared] = pred[..., :shared] + mean[..., :shared]
         return pred
 
     def _concat_inputs(self, x_enc: torch.Tensor, x_dec: torch.Tensor | None) -> torch.Tensor:
         if x_dec is None:
             pad = self.label_len + self.pred_len
-            zeros = torch.zeros(x_enc.size(0), pad, x_enc.size(-1), device=x_enc.device, dtype=x_enc.dtype)
+            zeros = torch.zeros(
+                x_enc.size(0),
+                pad,
+                x_enc.size(-1),
+                device=x_enc.device,
+                dtype=x_enc.dtype,
+            )
             x_dec = zeros
         return torch.cat([x_enc, x_dec], dim=1)
 
@@ -133,7 +153,35 @@ class Model(nn.Module):
         pos = nn.functional.interpolate(pos, size=seq_len, mode='linear', align_corners=False)
         return pos.transpose(1, 2)
 
-    def forward(self, x_enc, x_mark_enc=None, x_dec=None, x_mark_dec=None, mem_states=None):  # pylint: disable=unused-argument
+    def forward(
+        self,
+        x_enc: torch.Tensor,
+        x_mark_enc: torch.Tensor | None = None,
+        x_dec: torch.Tensor | None = None,
+        x_mark_dec: torch.Tensor | None = None,
+        mem_cache: Optional[List[Optional[NeuralMemState]]] = None,
+        return_mem_cache: bool = False,
+        detach_mem_state: bool = False,
+    ):
+        """
+        Args:
+            x_enc: [B, seq_len, C]
+            x_dec: [B, label_len + pred_len, C] or None
+            mem_cache:
+                - None: 不使用历史记忆（每层 mem_state= None）
+                - List[NeuralMemState | None]: 按层提供上一轮的记忆状态，
+                  长度应为 self.depth
+            return_mem_cache:
+                - True: 返回 (pred, next_mem_cache)
+                - False: 只返回 pred
+            detach_mem_state:
+                - True: 在传递 mem_state 跨多次 forward 时切断计算图（适合长序列推理）
+                - False: 完整保留计算图（适合单次长序列训练）
+
+        与 MAC 实现类似，这里的 mem_cache 就是“neural_mem_caches”的精简版本：
+        只存各层的 NeuralMemState，不考虑 KVCache 和 seq_index。
+        """
+        # 拼 encoder + decoder
         x_combined = self._concat_inputs(x_enc, x_dec)
         norm_enc, mean, std = self._normalize(x_enc)
 
@@ -147,16 +195,34 @@ class Model(nn.Module):
         tokens = self.input_proj(norm_seq)
         tokens = tokens + self._positional_encoding(tokens.size(1))
 
-        if mem_states is None:
-            mem_states = [None] * len(self.layers)
+        # 处理 mem_cache：如果没给，则全部为 None
+        if mem_cache is None:
+            mem_cache = [None] * len(self.layers)
+        # 容错：长度不对就截断 / 补 None
+        if len(mem_cache) < len(self.layers):
+            mem_cache = list(mem_cache) + [None] * (len(self.layers) - len(mem_cache))
+        elif len(mem_cache) > len(self.layers):
+            mem_cache = mem_cache[:len(self.layers)]
 
-        new_states = []
-        for layer, state in zip(self.layers, mem_states):
-            tokens, state = layer(tokens, state)
-            new_states.append(state)
+        prev_states_iter = iter(mem_cache)
+        next_mem_cache: List[NeuralMemState] = []
+
+        # 逐层传递 mem_state
+        for layer in self.layers:
+            prev_state = next(prev_states_iter, None)
+            tokens, new_state = layer(
+                tokens,
+                mem_state=prev_state,
+                detach_mem_state=detach_mem_state,
+            )
+            next_mem_cache.append(new_state)
 
         tokens = self.final_norm(tokens)
         pred_norm = self.out_proj(tokens[:, -self.pred_len :, :])
 
         pred = self._denormalize(pred_norm, mean, std)
-        return pred, new_states
+
+        if return_mem_cache:
+            return pred, next_mem_cache
+
+        return pred

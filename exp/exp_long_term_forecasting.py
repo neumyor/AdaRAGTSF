@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 logger = logging.getLogger(__name__)
 # Models that use retrieval/memory precomputation and custom forward signature
-RETRIEVAL_MODELS = {"RAFT", "Baseline", "BaselineNR", "PhaseFormerRA", "TimeRAF", "SimpleRA", "LatentMeanRA", "FutureFusionRA", "ConcatRetrievalRA"}
+RETRIEVAL_MODELS = {"RAFT", "Baseline", "BaselineNR", "PhaseFormerRA", "TimeRAF", "SimpleRA", "LatentMeanRA", "FutureFusionRA", "ConcatRetrievalRA", "ConcatGateRA"}
 
 warnings.filterwarnings('ignore')
 

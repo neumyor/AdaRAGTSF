@@ -201,6 +201,37 @@ def _add_model_specific_arguments(parser):
                     help="Soft gate hidden dimension for ConcatRetrievalRA",
                 ),
             ),
+            dict(
+                name="difficulty_file_suffix",
+                kwargs=dict(
+                    type=str,
+                    default="difficulty_normalized",
+                    help="File suffix for difficulty results in ConcatRetrievalRA",
+                ),
+            ),
+            dict(
+                name="difficulty_dataset_label",
+                kwargs=dict(
+                    type=str,
+                    default=None,
+                    help="Optional dataset label to disambiguate difficulty result filenames",
+                ),
+            ),
+        ],
+    )
+
+    register_group(
+        "ConcatGateRA",
+        "concatgatera",
+        [
+            dict(
+                name="random_gate_prob",
+                kwargs=dict(
+                    type=float,
+                    default=0.5,
+                    help="Probability of injecting retrieved neighbors during training for ConcatGateRA",
+                ),
+            ),
         ],
     )
 
@@ -591,6 +622,109 @@ def _add_model_specific_arguments(parser):
             ),
             dict(
                 name="titans_mem_mlp_expansion",
+                kwargs=dict(
+                    type=float,
+                    default=4.0,
+                    help="Expansion factor for the NeuralMemory MLP hidden dimension",
+                ),
+            ),
+        ],
+    )
+
+    register_group(
+        "Timba",
+        "timba",
+        [
+            dict(
+                name="timba_depth",
+                kwargs=dict(
+                    type=int,
+                    default=4,
+                    help="Number of stacked Timba blocks in the backbone",
+                ),
+            ),
+            dict(
+                name="timba_mem_chunk",
+                kwargs=dict(
+                    type=int,
+                    default=16,
+                    help="Chunk size used when NeuralMemory stores updates (smaller -> more chunks, more memory)",
+                ),
+            ),
+            dict(
+                name="timba_mem_heads",
+                kwargs=dict(
+                    type=int,
+                    default=1,
+                    help="Number of heads inside NeuralMemory (controls per-head weight copies)",
+                ),
+            ),
+            dict(
+                name="timba_mem_max_lr",
+                kwargs=dict(
+                    type=float,
+                    default=1e-2,
+                    help="Maximum adaptive learning rate for NeuralMemory updates",
+                ),
+            ),
+            dict(
+                name="timba_mem_per_param_lr",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=False,
+                    help="Enable per-parameter LR modulation inside NeuralMemory; use --no-timba_mem_per_param_lr to disable",
+                ),
+            ),
+            dict(
+                name="timba_mem_use_momentum",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=True,
+                    help="Enable momentum accumulator in NeuralMemory; use --no-timba_mem_use_momentum to disable",
+                ),
+            ),
+            dict(
+                name="timba_mem_momentum_order",
+                kwargs=dict(
+                    type=int,
+                    default=1,
+                    help="Momentum order used by NeuralMemory (1 = first-order)",
+                ),
+            ),
+            dict(
+                name="timba_mem_num_kv",
+                kwargs=dict(
+                    type=int,
+                    default=1,
+                    help="How many key/value updates each token emits when writing to memory",
+                ),
+            ),
+            dict(
+                name="timba_mem_qkv_diff_views",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=False,
+                    help="Allow NeuralMemory Q/K/V projections to receive different residual streams",
+                ),
+            ),
+            dict(
+                name="timba_mem_weight_residual",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=False,
+                    help="Let memory weights inherit residuals from previous layers",
+                ),
+            ),
+            dict(
+                name="timba_mem_mlp_depth",
+                kwargs=dict(
+                    type=int,
+                    default=2,
+                    help="Depth of the internal NeuralMemory MLP",
+                ),
+            ),
+            dict(
+                name="timba_mem_mlp_expansion",
                 kwargs=dict(
                     type=float,
                     default=4.0,
