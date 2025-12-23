@@ -1,24 +1,11 @@
+import math
 import os
+from datetime import datetime
 
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
-import matplotlib.pyplot as plt
-import pandas as pd
-import math
-from types import SimpleNamespace
 
-# Import model modules to reconstruct models from checkpoints
-from models import RAFT
-from models import Baseline
-from models import BaselineNR
-from models import PhaseFormer
-from models import SimpleLinear
-from models import PhaseFormerRA
-from models import TimeRAF
-from models import SimpleRA
-from models import FITS
-from models import TimeBase
-from models import Timba
 
 plt.switch_backend('agg')
 
@@ -134,72 +121,28 @@ def cal_accuracy(y_pred, y_true):
     return np.mean(y_pred == y_true)
 
 
-def load_model_from_checkpoint(ckpt_path, device=None, strict=True, override_args=None):
-    """
-    Load a fully-initialized model instance from a checkpoint that contains
-    both weights and model initialization metadata.
+def save_tensor(tensor, file_path, metadata=None, detach=True):
+    """Persist tensors/arrays with lightweight metadata for later inspection."""
+    if metadata is None:
+        metadata = {}
 
-    Args:
-        ckpt_path (str): Absolute or relative path to checkpoint file.
-        device (Optional[Union[str, torch.device]]): Device to move the model to. Defaults to CPU.
-        strict (bool): Whether to enforce that the keys in state_dict match the model. Defaults True.
-        override_args (Optional[dict]): Optional dict to override/augment saved init args.
-
-    Returns:
-        model (torch.nn.Module): The constructed model with weights loaded and moved to device.
-        meta (dict): Metadata loaded from checkpoint (includes 'model_name' and 'init_args' when available).
-    """
-    map_location = device if device is not None else 'cpu'
-    ckpt_obj = torch.load(ckpt_path, map_location=map_location)
-
-    # Backward compatibility: raw state_dict or rich checkpoint
-    if isinstance(ckpt_obj, dict) and 'state_dict' in ckpt_obj:
-        state_dict = ckpt_obj['state_dict']
-        model_name = ckpt_obj.get('model_name')
-        init_args = ckpt_obj.get('init_args') or {}
-        meta = {k: ckpt_obj.get(k) for k in ['model_name', 'init_args']}
+    if isinstance(tensor, torch.Tensor):
+        data = tensor.detach().cpu() if detach else tensor.cpu()
+    elif isinstance(tensor, np.ndarray):
+        data = torch.from_numpy(np.asarray(tensor))
     else:
-        state_dict = ckpt_obj
-        model_name = None
-        init_args = {}
-        meta = {}
+        raise TypeError("save_tensor expects torch.Tensor or np.ndarray input")
 
-    # Allow caller to supply/override args
-    if override_args:
-        init_args = {**init_args, **override_args}
-        if 'model' in override_args and not model_name:
-            model_name = override_args['model']
+    directory = os.path.dirname(file_path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
 
-    if not model_name:
-        raise ValueError("Checkpoint does not contain 'model_name'. Provide override_args={'model': ...} to specify.")
-
-    # Registry mirrors Exp_Basic.model_dict
-    model_registry = {
-        'RAFT': RAFT,
-        'Baseline': Baseline,
-        'BaselineNR': BaselineNR,
-        'PhaseFormer': PhaseFormer,
-        'PhaseFormerRA': PhaseFormerRA,
-        'TimeRAF': TimeRAF,
-        'SimpleLinear': SimpleLinear,
-        'SimpleRA': SimpleRA,
-        'FITS': FITS,
-        'TimeBase': TimeBase,
+    payload = {
+        "tensor": data,
+        "shape": tuple(data.shape),
+        "dtype": str(data.dtype),
+        "metadata": metadata,
+        "saved_at": datetime.utcnow().isoformat() + "Z",
     }
-
-    if model_name not in model_registry:
-        raise KeyError(f"Unknown model_name '{model_name}' in checkpoint. Available: {list(model_registry.keys())}")
-
-    # Build args namespace from saved init args
-    args_ns = SimpleNamespace(**init_args)
-
-    # Construct model and load weights
-    model_mod = model_registry[model_name]
-    model = model_mod.Model(args_ns).float()
-
-    # Move to device if provided
-    if device is not None:
-        model = model.to(device)
-
-    model.load_state_dict(state_dict, strict=strict)
-    return model, meta
+    torch.save(payload, file_path)
+    return file_path

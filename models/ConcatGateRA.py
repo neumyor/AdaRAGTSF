@@ -156,7 +156,16 @@ class Model(_ConcatRetrievalRAModel):
                 neighbor_hist_raw[:, :, c] = raw_hist
                 neighbor_fut_raw[:, :, c] = raw_fut
 
-        y_hat = self.model.forward(x_concat)
+        output = self.model.forward(x_concat)
+
+        have_aux_loss = False
+        if isinstance(output, tuple):
+            y_hat = output[0]
+            aux_loss = output[1]
+            have_aux_loss = True
+        else:
+            y_hat = output
+            aux_loss = None
 
         if self.concat_norm_mode in {"local_revin", "global_revin"}:
             assert local_mean is not None and local_std is not None
@@ -166,4 +175,7 @@ class Model(_ConcatRetrievalRAModel):
             assert neighbor_hist_raw is not None and neighbor_fut_raw is not None
             return y_hat, neighbor_hist_raw, neighbor_fut_raw
 
-        return y_hat
+        if have_aux_loss:
+            return y_hat, aux_loss
+        else:
+            return y_hat

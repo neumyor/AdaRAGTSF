@@ -18,7 +18,19 @@ from types import SimpleNamespace
 
 logger = logging.getLogger(__name__)
 # Models that use retrieval/memory precomputation and custom forward signature
-RETRIEVAL_MODELS = {"RAFT", "Baseline", "BaselineNR", "PhaseFormerRA", "TimeRAF", "SimpleRA", "LatentMeanRA", "FutureFusionRA", "ConcatRetrievalRA", "ConcatGateRA"}
+RETRIEVAL_MODELS = {
+    "RAFT",
+    "Baseline",
+    "BaselineNR",
+    "PhaseFormerRA",
+    "TimeRAF",
+    "SimpleRA",
+    "LatentMeanRA",
+    "FutureFusionRA",
+    "ConcatRetrievalRA",
+    "ConcatGateRA",
+    "CycleNet",
+}
 
 warnings.filterwarnings('ignore')
 
@@ -201,7 +213,13 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         return model_optim
 
     def _select_criterion(self):
-        criterion = nn.MSELoss()
+        loss_name = str(getattr(self.args, 'loss', 'MSE')).strip().upper()
+        if loss_name in {'MAE', 'L1'}:
+            criterion = nn.L1Loss()
+        elif loss_name in {'MSE', 'L2'}:
+            criterion = nn.MSELoss()
+        else:
+            raise ValueError(f"Unsupported loss '{loss_name}'. Use MSE or MAE.")
         return criterion
 
     def vali(self, data, loader, criterion, mode='valid'):
@@ -366,9 +384,9 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 epoch + 1, train_steps, train_loss, vali_loss, test_loss))
 
             adjust_learning_rate(model_optim, epoch + 1, self.args)
-            # We do not use early stopping
             
             if vali_loss < best_valid_loss:
+                print(f'Validation loss improved ({best_valid_loss:.7f} --> {vali_loss:.7f}).  Saving model ...')
                 best_model = copy.deepcopy(self.model)
                 best_valid_loss = vali_loss
                 
@@ -469,14 +487,27 @@ class Exp_Long_Term_Forecast(Exp_Basic):
 
                     if self.args.model in RETRIEVAL_MODELS:
                         if capture_neighbors:
-                            outputs, nbr_hist, nbr_fut = self.model(
+                            model_out = self.model(
                                 batch_x,
                                 index,
                                 mode=mode,
                                 return_neighbors=True,
                             )
-                            neighbor_hists.append(nbr_hist.detach().cpu().numpy())
-                            neighbor_futs.append(nbr_fut.detach().cpu().numpy())
+                            nbr_hist = None
+                            nbr_fut = None
+                            if isinstance(model_out, (tuple, list)):
+                                outputs = model_out[0]
+                                if len(model_out) > 1:
+                                    nbr_hist = model_out[1]
+                                if len(model_out) > 2:
+                                    nbr_fut = model_out[2]
+                            else:
+                                outputs = model_out
+
+                            if nbr_hist is not None:
+                                neighbor_hists.append(nbr_hist.detach().cpu().numpy())
+                            if nbr_fut is not None:
+                                neighbor_futs.append(nbr_fut.detach().cpu().numpy())
                         else:
                             outputs = self.model(batch_x, index, mode=mode)
                     else:
@@ -601,7 +632,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         print('Test -> mse:{}, mae:{}, dtw:{}'.format(test_mse, test_mae, dtw))
         f = open("result_long_term_forecast.txt", 'a')
         f.write(setting + "  \n")
-        f.write('train_mse:{}, train_mae:{} | val_mse:{}, val_mae:{} | test_mse:{}, test_mae:{}, dtw:{}'.format(train_mse, train_mae, val_mse, val_mae, test_mse, test_mae, dtw))
+        f.write('test_mse:{}, test_mae:{}, dtw:{} | train_mse:{}, train_mae:{} | val_mse:{}, val_mae:{}'.format(test_mse, test_mae, dtw, train_mse, train_mae, val_mse, val_mae))
         f.write('\n')
         f.write('\n')
         f.close()
@@ -630,7 +661,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
 
         logger.info(
             f"Dataset: {self.args.data}, Model: {self.args.model}, Seq_len: {self.args.seq_len}, Pred_len: {self.args.pred_len}, "
-            f"Train MSE: {train_mse:.4f}, Train MAE: {train_mae:.4f}, Val MSE: {val_mse:.4f}, Val MAE: {val_mae:.4f}, Test MSE: {test_mse:.4f}, Test MAE: {test_mae:.4f}"
+            f"Test MSE: {test_mse:.4f}, Test MAE: {test_mae:.4f}, Train MSE: {train_mse:.4f}, Train MAE: {train_mae:.4f}, Val MSE: {val_mse:.4f}, Val MAE: {val_mae:.4f}"
         )
 
         # Close tee

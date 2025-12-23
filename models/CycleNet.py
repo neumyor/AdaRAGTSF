@@ -2,31 +2,6 @@ import torch
 import torch.nn as nn
 
 
-"""
-Example arguments:
-
-model_type='mlp'
-seq_len=720
-
-python -u run.py \
-    --is_training 1 \
-    --root_path $root_path_name \
-    --data_path $data_path_name \
-    --model_id $model_id_name'_'$seq_len'_'$pred_len \
-    --model $model_name \
-    --data $data_name \
-    --features M \
-    --seq_len $seq_len \
-    --pred_len $pred_len \
-    --enc_in 862 \
-    --cycle 168 \
-    --model_type $model_type \
-    --train_epochs 30 \
-    --patience 5 \
-    --itr 1 --batch_size 64 --learning_rate 0.0005 --random_seed $random_seed
-"""
-
-
 class RevIN(nn.Module):
     """Minimal reversible instance normalization copied from `models.SimpleLinear`."""
 
@@ -65,7 +40,11 @@ class RecurrentCycle(torch.nn.Module):
         self.data = torch.nn.Parameter(torch.zeros(cycle_len, channel_size), requires_grad=True)
 
     def forward(self, index, length):
-        gather_index = (index.view(-1, 1) + torch.arange(length, device=index.device).view(1, -1)) % self.cycle_len    
+        index = index.long()
+        gather_index = (
+            index.view(-1, 1)
+            + torch.arange(length, device=index.device, dtype=torch.long).view(1, -1)
+        ) % self.cycle_len
         return self.data[gather_index]
 
 
@@ -110,7 +89,7 @@ class Model(nn.Module):
         else:
             stats = None
 
-        cycle_index = (index % self.cycle_len).to(x.device)
+        cycle_index = (index.long() % self.cycle_len).to(x.device)
         x = x - self.cycleQueue(cycle_index, self.seq_len)
 
         y = self.model(x.permute(0, 2, 1)).permute(0, 2, 1)

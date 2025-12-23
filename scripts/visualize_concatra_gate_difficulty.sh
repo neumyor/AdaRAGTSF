@@ -3,7 +3,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LOG_ROOT="${REPO_ROOT}/logs/temp"
+LOG_ROOT="${REPO_ROOT}/logs/ConcatRA_HardGate_weather"
 VIS_SCRIPT="${REPO_ROOT}/tools/visualize_gate_difficulty.py"
 
 USE_GPU="${USE_GPU:-0}"

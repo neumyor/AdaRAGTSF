@@ -50,6 +50,23 @@ class IdentityModel(nn.Module):
         # x: (B, C, L)
         # For identity, return x directly as (B, C, L)
         return x
+    
+class NearbyEmphasisModel(nn.Module):
+    """
+    A model that emphasizes nearby time steps in the input sequence.
+    This is a placeholder for more complex logic.
+    """
+
+    def __init__(self, channels: int, seq_len: int, last_values: int = 40):
+        super().__init__()
+        self.channels = channels
+        self.seq_len = seq_len
+        self.last_values = last_values
+
+    def encode(self, x: torch.Tensor) -> torch.Tensor:
+        zeros = torch.zeros_like(x)
+        zeros[:, :, -self.last_values:] = x[:, :, -self.last_values:]
+        return zeros
 
 
 class Model(nn.Module):
@@ -103,6 +120,18 @@ class Model(nn.Module):
             )
         self.concat_scheme: str = scheme_canonical
         self.concat_total_len: int = self._compute_concat_len()
+
+        # --- Retrieval encoder selection ---
+        self.use_nearby_emphasis: bool = bool(
+            getattr(configs, "use_nearby_emphasis", True)
+        )
+        nearby_last_values = int(getattr(configs, "nearby_last_values", 32))
+        if nearby_last_values <= 0:
+            raise ValueError("nearby_last_values must be positive")
+        self.nearby_last_values: int = min(self.seq_len, nearby_last_values)
+        self._retrieval_encoder_tag = (
+            f"nearby_emphasis_{self.nearby_last_values}|" if self.use_nearby_emphasis else "identity"
+        )
 
         # --- The main forecaster for all variables ---
         self.model: nn.Module
@@ -169,10 +198,13 @@ class Model(nn.Module):
         self._split_time_pairs: Dict[str, List[Tuple[Tuple, Tuple]]] = {}
 
         # Cache control: allow override via configs
-        self._cache_dir = str(
-            getattr(configs, "retrieval_cache_dir", "")
-            or os.path.join("./cache", "retrieval")
-        )
+        cache_dir_override = str(getattr(configs, "retrieval_cache_dir", "") or "").strip()
+        if cache_dir_override:
+            self._cache_dir = cache_dir_override
+        else:
+            self._cache_dir = os.path.join(
+                "./cache", f"concat_retrieval_ra_{self._retrieval_encoder_tag}"
+            )
         os.makedirs(self._cache_dir, exist_ok=True)
 
         # Normalization statistics placeholders
@@ -423,11 +455,25 @@ class Model(nn.Module):
         logger.info(
             "[ConcatRetrievalRA] Using RetrievalBuilder to prepare dataset and build indices..."
         )
+        if self.use_nearby_emphasis:
+            encoder_model = NearbyEmphasisModel(
+                channels=rb_config["channels"],
+                seq_len=rb_config["seq_len"],
+                last_values=self.nearby_last_values,
+            )
+            logger.info(
+                f"[ConcatRetrievalRA] Retrieval encoder: NearbyEmphasisModel(last_values={self.nearby_last_values})"
+            )
+        else:
+            encoder_model = IdentityModel(
+                channels=rb_config["channels"],
+                seq_len=rb_config["seq_len"],
+            )
+            logger.info("[ConcatRetrievalRA] Retrieval encoder: IdentityModel")
+
         rb = RetrievalBuilder(
             rb_config,
-            model=IdentityModel(
-                channels=rb_config["channels"], seq_len=rb_config["seq_len"]
-            ),
+            model=encoder_model,
         )
         rb.build_if_needed(train_data, valid_data, test_data)
 

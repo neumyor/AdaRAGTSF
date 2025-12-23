@@ -1,6 +1,37 @@
 import torch
 import torch.nn as nn
-from models.SimpleLinear import RevIN
+
+
+class RevIN(nn.Module):
+    """
+    Reversible Instance Normalization over time (per-sample, per-variable).
+
+    Normalizes inputs along the temporal axis for each sample and variable.
+    Input is shaped (B, L, C). The stored statistics allow exact de-normalization
+    at the output stage so predictions can be mapped back to the original scale.
+    """
+
+    def __init__(self, num_features: int, eps: float = 1e-5, affine: bool = False):
+        super().__init__()
+        self.eps = eps
+        self.affine = affine
+        if affine:
+            self.weight = nn.Parameter(torch.ones(1, 1, num_features))
+            self.bias = nn.Parameter(torch.zeros(1, 1, num_features))
+
+    def normalize(self, x):  # x: (B, L, C)
+        mu = x.mean(dim=1, keepdim=True)  # (B,1,C)
+        var = x.var(dim=1, keepdim=True, unbiased=False)
+        sigma = (var + self.eps).sqrt()
+        xn = (x - mu) / sigma
+        if self.affine:
+            xn = xn * self.weight + self.bias
+        return xn, (mu, sigma)
+
+    def denormalize(self, y, stats):  # y: (B, L', C)
+        mu, sigma = stats
+        return y * sigma + mu
+
 
 class Model(nn.Module):
 

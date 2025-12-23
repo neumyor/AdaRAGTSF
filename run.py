@@ -90,6 +90,15 @@ def _configure_device(args):
     return args.device
 
 
+def _set_global_seed(seed: int):
+    """Seed python, numpy, and torch RNGs for reproducibility."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
 # --- Model-specific option registration -------------------------------------------------------
 def _add_model_specific_arguments(parser):
     """Attach model-specific CLI args and consistent prefixed aliases."""
@@ -142,6 +151,22 @@ def _add_model_specific_arguments(parser):
                     type=float,
                     default=1e-6,
                     help="Epsilon for normalization in ConcatRetrievalRA",
+                ),
+            ),
+            dict(
+                name="use_nearby_emphasis",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=True,
+                    help="Use NearbyEmphasisModel for retrieval encoding; --no-use_nearby_emphasis switches to IdentityModel",
+                ),
+            ),
+            dict(
+                name="nearby_last_values",
+                kwargs=dict(
+                    type=int,
+                    default=32,
+                    help="Tail length emphasized by NearbyEmphasisModel when enabled",
                 ),
             ),
             dict(
@@ -325,7 +350,7 @@ def _add_model_specific_arguments(parser):
 
     register_group(
         "PhaseFormerRA",
-        "phaseformer",
+        "phaseformerra",
         [
             dict(
                 name="phaseformer_ckpt",
@@ -439,7 +464,7 @@ def _add_model_specific_arguments(parser):
     )
 
     register_group(
-        "PhaseFormer hyperparameters",
+        "PhaseFormer",
         "phaseformer",
         [
             dict(
@@ -490,6 +515,120 @@ def _add_model_specific_arguments(parser):
                     help="Base period length (hours) for PhaseFormer",
                 ),
             ),
+
+            # Additional PhaseFormer options required by models/PhaseFormer.py
+            dict(
+                name="phase_attn_dropout",
+                kwargs=dict(
+                    type=float,
+                    default=0.1,
+                    help="Dropout for phase routing attention",
+                ),
+            ),
+            dict(
+                name="phase_attn_use_relpos",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=True,
+                    help="Use relative positional encoding in phase attention",
+                ),
+            ),
+            dict(
+                name="phase_attn_window",
+                kwargs=dict(
+                    type=int,
+                    default=None,
+                    help="Window size for phase attention (None = global)",
+                ),
+            ),
+            dict(
+                name="phase_attention_dim",
+                kwargs=dict(
+                    type=int,
+                    default=None,
+                    help="Internal attention dimensionality for phase attention (optional)",
+                ),
+            ),
+            dict(
+                name="phase_use_pos_embed",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=True,
+                    help="Enable learnable positional embeddings for phases",
+                ),
+            ),
+            dict(
+                name="phase_pos_dropout",
+                kwargs=dict(
+                    type=float,
+                    default=0.0,
+                    help="Dropout applied to phase positional embeddings",
+                ),
+            ),
+
+            # New scheme flags (PCCB/LCAR/CC-FFN)
+            dict(
+                name="use_pccb",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=False,
+                    help="Enable Parallel Cyclic-Conv Branch (PCCB) in routing layers",
+                ),
+            ),
+            dict(
+                name="use_lcar",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=False,
+                    help="Enable Local-Context Aware Routing (LCAR)",
+                ),
+            ),
+            dict(
+                name="use_cc_ffn",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=False,
+                    help="Enable Cyclic-Conv Feed-Forward Network (CC-FFN)",
+                ),
+            ),
+
+            # Phase encoder / predictor options
+            dict(
+                name="phase_encoder_use_mlp",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=False,
+                    help="Use MLP projection in PhaseEmbedding",
+                ),
+            ),
+            dict(
+                name="phase_encoder_dropout",
+                kwargs=dict(
+                    type=float,
+                    default=0.0,
+                    help="Dropout inside PhaseEmbedding when using MLP",
+                ),
+            ),
+            dict(
+                name="predictor_use_mlp",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=False,
+                    help="Use MLP decoder in PhasePredictor",
+                ),
+            ),
+            dict(
+                name="predictor_dropout",
+                kwargs=dict(
+                    type=float,
+                    default=0.0,
+                    help="Dropout inside PhasePredictor when using MLP",
+                ),
+            ),
+
+            
+
+
         ],
     )
 
@@ -734,13 +873,116 @@ def _add_model_specific_arguments(parser):
         ],
     )
 
+    register_group(
+        "xLSTMMixer hyperparameters",
+        "xlstmmixer",
+        [
+            dict(
+                name="xlstm_embedding_dim",
+                kwargs=dict(
+                    type=int,
+                    default=256,
+                    help="Embedding dimension for xLSTM in xLSTMMixer",
+                ),
+            ),
+            dict(
+                name="num_mem_tokens",
+                kwargs=dict(
+                    type=int,
+                    default=0,
+                    help="Number of memory tokens for xLSTM in xLSTMMixer",
+                ),
+            ),
+            dict(
+                name="num_tokens_per_variate",
+                kwargs=dict(
+                    type=int,
+                    default=1,
+                    help="Number of tokens per variate for xLSTM in xLSTMMixer",
+                ),
+            ),
+            dict(
+                name="xlstm_dropout",
+                kwargs=dict(
+                    type=float,
+                    default=0.1,
+                    help="Dropout rate for xLSTM in xLSTMMixer",
+                ),
+            ),
+            dict(
+                name="xlstm_conv1d_kernel_size",
+                kwargs=dict(
+                    type=int,
+                    default=4,
+                    help="Conv1D kernel size for xLSTM in xLSTMMixer",
+                ),
+            ),
+            dict(
+                name="xlstm_num_heads",
+                kwargs=dict(
+                    type=int,
+                    default=8,
+                    help="Number of heads for xLSTM in xLSTMMixer",
+                ),
+            ),
+            dict(
+                name="xlstm_num_blocks",
+                kwargs=dict(
+                    type=int,
+                    default=1,
+                    help="Number of xLSTM blocks in xLSTMMixer",
+                ),
+            ),
+            dict(
+                name="backcast",
+                kwargs=dict(
+                    action=BooleanOptionalAction,
+                    default=True,
+                    help="Use backcast in xLSTMMixer; --no-backcast to disable",
+                ),
+            ),
+            dict(
+                name="packing",
+                kwargs=dict(
+                    type=int,
+                    default=1,
+                    help="Packing factor for xLSTMMixer",
+                ),
+            ),
+            dict(
+                name="backbone",
+                kwargs=dict(
+                    type=str,
+                    default="nlinear",
+                    help="Backbone model for xLSTMMixer",
+                ),
+            ),
+            dict(
+                name="decomposition_kernel",
+                kwargs=dict(
+                    type=int,
+                    default=25,
+                    help="Decomposition kernel size for xLSTMMixer",
+                ),
+            ),
+            dict(
+                name="ablation_mode",
+                kwargs=dict(
+                    type=str,
+                    default="full",
+                    help="Ablation mode for xLSTMMixer",
+                ),
+            ),
+        ],
+    )
+
     return parser
 
 
 def build_arg_parser(add_help=True):
     """Construct the canonical CLI parser so other scripts can reuse it."""
     parser = argparse.ArgumentParser(
-        description="RAFT: Retrieval-Augmented Forecasting of Time-series",
+        description="Retrieval-Augmented Forecasting of Time-series",
         add_help=add_help,
     )
 
@@ -1095,17 +1337,12 @@ def build_arg_parser(add_help=True):
 
 
 if __name__ == "__main__":
-    # --- Seed all RNGs for reproducibility ---
-    fix_seed = 0
-    random.seed(fix_seed)
-    np.random.seed(fix_seed)
-    torch.manual_seed(fix_seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
-
     # --- CLI parser bootstrap ---
     parser = build_arg_parser()
     args = parser.parse_args()
+
+    # --- Seed all RNGs for reproducibility ---
+    _set_global_seed(args.seed)
 
     _configure_device(args)
 

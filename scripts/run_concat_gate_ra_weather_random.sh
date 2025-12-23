@@ -5,54 +5,39 @@
 
 set -euo pipefail
 
-SEQ_LENS=(192)
-NORM_MODES=(local_revin)
-RANDOM_GATE_PROBS=(0 1)
+echo "Running ConcatGateRA | seq_len=192 | norm=local_revin | rand_prob=0.25"
 
-# Update if difficulty files live elsewhere
-DIFFICULTY_RESULTS_DIR="logs/difficulty"
-DIFFICULTY_FILE_SUFFIX="phaseformer_difficulty"
-DIFFICULTY_DATASET_LABEL="Weather"
-DEFAULT_DIFFICULTY_VALUE=0.0
-HARD_GATE_THRESHOLD=0.3
-
-for SEQ_LEN in "${SEQ_LENS[@]}"; do
-    for NORM_MODE in "${NORM_MODES[@]}"; do
-        for RAND_PROB in "${RANDOM_GATE_PROBS[@]}"; do
-            echo "Running ConcatGateRA | seq_len=${SEQ_LEN} | norm=${NORM_MODE} | rand_prob=${RAND_PROB}"
-
-            python run.py \
-                --model ConcatGateRA \
-                --data custom \
-                --root_path ./data/weather/ \
-                --data_path weather.csv \
-                --channel_limit 21 \
-                --enc_in 21 \
-                --dec_in 21 \
-                --c_out 21 \
-                --seq_len "${SEQ_LEN}" \
-                --pred_len 96 \
-                --topk 1 \
-                --kb_stride 4 \
-                --latent_dim 8 \
-                --phase_layers 2 \
-                --period_len 24 \
-                --phase_encoder_hidden 16 \
-                --predictor_hidden 32 \
-                --phase_num_routers 4 \
-                --phase_attn_heads 4 \
-                --train_epochs 20 \
-                --batch_size 32 \
-                --learning_rate 0.001 \
-                --difficulty_mode "difficulty-hard-gate" \
-                --concat_norm_mode "${NORM_MODE}" \
-                --difficulty_results_dir "${DIFFICULTY_RESULTS_DIR}" \
-                --difficulty_file_suffix "${DIFFICULTY_FILE_SUFFIX}" \
-                --difficulty_dataset_label "${DIFFICULTY_DATASET_LABEL}" \
-                --default_difficulty_value "${DEFAULT_DIFFICULTY_VALUE}" \
-                --hard_gate_threshold "${HARD_GATE_THRESHOLD}" \
-                --random_gate_prob "${RAND_PROB}" \
-                --des "ConcatGateRA_weather_${SEQ_LEN}_96_${NORM_MODE}_rand${RAND_PROB}_th${HARD_GATE_THRESHOLD}"
-        done
-    done
-done
+python run.py \
+    --model ConcatGateRA \
+    --data custom \
+    --root_path ./data/weather/ \
+    --data_path weather.csv \
+    --channel_limit 21 \
+    --enc_in 21 \
+    --dec_in 21 \
+    --c_out 21 \
+    --seq_len 192 \
+    --pred_len 96 \
+    --topk 1 \
+    --kb_stride 4 \
+    --latent_dim 8 \
+    --phase_layers 2 \
+    --period_len 24 \
+    --phase_encoder_hidden 16 \
+    --predictor_hidden 32 \
+    --phase_num_routers 4 \
+    --phase_attn_heads 4 \
+    --train_epochs 10 \
+    --batch_size 32 \
+    --learning_rate 0.001 \
+    --difficulty_mode "difficulty-hard-gate" \
+    --concat_norm_mode "local_revin" \
+    --difficulty_results_dir "logs/difficulty" \
+    --difficulty_file_suffix "phaseformer_difficulty" \
+    --difficulty_dataset_label "Weather" \
+    --default_difficulty_value 0.0 \
+    --hard_gate_threshold 0 \
+    --random_gate_prob 0.25 \
+    --des "ConcatGateRA_weather_192_96_local_revin_rand0.25_th0_nearby_72" \
+    --use_nearby_emphasis \
+    --nearby_last_values 72
