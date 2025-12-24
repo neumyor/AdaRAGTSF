@@ -7,7 +7,6 @@ python run.py \
     --task_name long_term_forecast \
     --is_training 1 \
     --model PhaseFormer \
-    --model_id weather_192_96_phaseformer \
     --data custom \
     --root_path ./data/weather/ \
     --data_path weather.csv \
@@ -27,12 +26,13 @@ python run.py \
     --predictor_hidden 64 \
     --phase_num_routers 8 \
     --phase_attn_heads 1 \
-    --train_epochs 10 \
+    --train_epochs 30 \
     --patience 5 \
     --itr 1 \
     --num_workers 10 \
     --batch_size 32 \
     --learning_rate 0.001 \
     --seed 2021 \
-    --des "PhaseFormerRevNormPCCB_Weather_192-96" \
-    --log_root "./logs/PhaseFormerRevNormPCCB/"
+    --no-use_revin \
+    --des "PhaseFormer_Weather_192-96" \
+    --log_root "./logs/PhaseFormer/"

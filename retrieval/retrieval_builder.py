@@ -26,6 +26,7 @@ import torch.nn as nn
 import time
 
 from retrieval.process import FaissRetrieval
+from contracts.retrieval import IRetrievalProcess
 
 
 class RetrievalBuilder:
@@ -319,9 +320,9 @@ class RetrievalBuilder:
         return tr_corpus_vals, tr_corpus_futs, tr_corpus_tfs, tr_corpus_pairs, corpus_indices_np, stride
 
     @staticmethod
-    def build_retrievers(channels: int, hidden_dim: int, retriever_index_params: Dict[str, Any]) -> List[FaissRetrieval]:
-        """Create FaissRetrieval instances and initialize indices."""
-        tmp_retrievers: List[FaissRetrieval] = []
+    def build_retrievers(channels: int, hidden_dim: int, retriever_index_params: Dict[str, Any]) -> List[IRetrievalProcess]:
+        """Create Retrieval instances and initialize indices."""
+        tmp_retrievers: List[IRetrievalProcess] = []
         for _ in range(channels):
             retr = FaissRetrieval(params=retriever_index_params)
             retr.metric = 'l2'
@@ -331,7 +332,7 @@ class RetrievalBuilder:
 
     @staticmethod
     def encode_corpus_into_retrievers(
-        retrievers: List[FaissRetrieval],
+        retrievers: List[IRetrievalProcess],
         corpus_tensor: torch.Tensor,
         model: Any,
         target_device: torch.device,
@@ -409,9 +410,16 @@ class RetrievalBuilder:
         train_pairs = self._split_time_pairs['train']
         excl_lists: List[List[int]] = []
         if self.retrieval_target == 'values':  # Only exclude for historical retrieval
+            # Previous overlap-based exclusion kept for reference.
+            # for i in tqdm(range(N), desc=f"RetrievalBuilder: precomputing exclusion lists in {split}"):
+            #     earliest_q, latest_q = time_pairs[i]
+            #     ex_list = [j for j, (s_j, e_j) in enumerate(train_pairs) if (s_j < latest_q) and (e_j > earliest_q)]
+            #     excl_lists.append(ex_list)
+
+            # Enforce retrieval windows to end no later than the query start time to maintain strict causality.
             for i in tqdm(range(N), desc=f"RetrievalBuilder: precomputing exclusion lists in {split}"):
-                earliest_q, latest_q = time_pairs[i]
-                ex_list = [j for j, (s_j, e_j) in enumerate(train_pairs) if (s_j < latest_q) and (e_j > earliest_q)]
+                earliest_q, _ = time_pairs[i]
+                ex_list = [j for j, (_, e_j) in enumerate(train_pairs) if e_j > earliest_q]
                 excl_lists.append(ex_list)
         else:
             excl_lists = [[] for _ in range(N)]  # No exclusions for future retrieval

@@ -13,6 +13,7 @@ except Exception:
     faiss = None  # type: ignore
     _has_faiss = False
 
+
 class FaissRetrieval(IRetrievalProcess):
     """
     FAISS-based retrieval supporting incremental build and persistence.

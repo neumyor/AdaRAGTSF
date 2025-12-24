@@ -4,6 +4,7 @@ from models import PhaseFormer
 from models import FITS
 from models import CycleNet
 from models import ConcatRetrievalRA
+from models import ConcatRA
 from models import ConcatGateRA
 from models import xLSTMMixer
 
@@ -16,6 +17,7 @@ class Exp_Basic(object):
             'FITS': FITS,
             'CycleNet': CycleNet,
             'ConcatRetrievalRA': ConcatRetrievalRA,
+            'ConcatRA': ConcatRA,
             'ConcatGateRA': ConcatGateRA,
             'xLSTMMixer': xLSTMMixer,
         }

@@ -28,6 +28,7 @@ RETRIEVAL_MODELS = {
     "LatentMeanRA",
     "FutureFusionRA",
     "ConcatRetrievalRA",
+    "ConcatRA",
     "ConcatGateRA",
     "CycleNet",
 }

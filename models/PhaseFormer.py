@@ -168,7 +168,6 @@ class CrossPhaseRoutingLayer(nn.Module):
 
         # Residual
         out = x + self.dropout_layer(router_receive)
-
         out, stats = self.latent_revin_1(out, mode='norm')
 
         # MLP block + Residual

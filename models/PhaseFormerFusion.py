@@ -2,94 +2,47 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from typing import Optional
-from einops import rearrange
 from layers.SelfAttention_Family import AttentionLayer, FullAttention
 
 
-class PhaseAwareTrend(nn.Module):
-    def __init__(self, num_phases, p_in, p_out, rank=32):
+class LatentRevIN(nn.Module):
+    """
+    针对隐藏层特征维度 D 的统计信息保存与恢复模块。
+    用于在 LayerNorm 抹除均值/方差差异前记录信息，并在后续恢复，
+    从而保留不同相位（Phase）之间的宏观统计趋势（如单调递增）。
+    """
+    def __init__(self, num_features: int, eps: float = 1e-5):
         super().__init__()
-        self.predictor = nn.Linear(num_phases * p_in, num_phases * p_out)
-        self.p_out = p_out
+        self.eps = eps
+        # num_features 即为代码中的 latent_dim (D)
+        self.num_features = num_features
 
-    def forward(self, x):
-        # x: (B, C, L, P_in)
-        output = self.predictor(rearrange(x, 'b c l p -> b c (p l)'))
-        output = rearrange(output, 'b c (p l) -> b c l p', p=self.p_out)
-        return output
+    def forward(self, x, mode='norm', stats=None):
+        if mode == 'norm':
+            return self._normalize(x)
+        elif mode == 'denorm':
+            return self._denormalize(x, stats)
+        else:
+            raise NotImplementedError("Mode should be 'norm' or 'denorm'")
 
-class DeviationAwareGating(nn.Module):
-    def __init__(self, latent_dim, channels, reduction_ratio=4):
-        super().__init__()
+    def _normalize(self, x):
+        # x 形状可以是 (B, C, L, D) 或 (BC, L, D)
+        # 计算最后一个维度 D 的均值和标准差
+        # dim=-1 确保了每个相位 (L) 都有自己独立的统计量
+        mu = x.mean(dim=-1, keepdim=True)
+        var = x.var(dim=-1, keepdim=True, unbiased=False)
+        sigma = (var + self.eps).sqrt()
+        
+        xn = (x - mu) / sigma
+        return xn, (mu, sigma)
 
-        hidden_dim = max(4, latent_dim // reduction_ratio)
-
-        # 从统计偏差特征到门控值的映射网络
-        self.mlp = nn.Sequential(
-            nn.Linear(latent_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, 1),   # 输出一个标量门控系数
-            nn.Sigmoid()
-        )
-
-    def forward(self, Z):
-        """
-        Args:
-            Z: Tensor of shape (B, C, L, D)
-
-        Returns:
-            gate: Tensor of shape (B, C, 1)
-        """
-
-        # 1. 计算均值中心 (Centroid)
-        z_mean = Z.mean(dim=2, keepdim=True)      # (B, C, 1, D)
-        # 2. 计算每个相位相对于中心的绝对偏差
-        deviation = torch.abs(Z - z_mean)         # (B, C, L, D)
-        # 3. 对 L 维度求平均，得到平均偏差特征
-        #    表征样本在各特征维度上的平均离散程度
-        avg_deviation = deviation.mean(dim=2)    # (B, C, D)
-        # 4. 通过 MLP 生成门控值
-        #    理论上：偏差小（相似）→ 门控小；偏差大 → 门控大
-        gate = self.mlp(avg_deviation)            # (B, C, 1)
-        return gate
+    def _denormalize(self, x, stats):
+        # x 是经过模型处理后的特征 (B, C, L, D)
+        # stats 是之前 normalize 存下的 (mu, sigma)
+        mu, sigma = stats
+        # 恢复原始的均值偏置和特征尺度
+        return x * sigma + mu
     
-
-# class DeviationAwareGating(nn.Module):
-#     def __init__(self, latent_dim, channels, reduction_ratio=4):
-#         super().__init__()
-#         # 我们不需要复杂的 MLP，只需要一个加权的求和
-#         # 定义可学习的权重参数
-#         self.weight = nn.Parameter(torch.randn(latent_dim))
-#         self.bias = nn.Parameter(torch.zeros(1))
-        
-#         # 初始化：
-#         # 1. 权重设为小的正数
-#         # 2. 偏置设为负数，确保在偏差为0时，门控关闭 (sigmoid(-bias) -> 0)
-#         nn.init.uniform_(self.weight, 0.0, 0.1) 
-#         nn.init.constant_(self.bias, -2.0)      
-
-#     def forward(self, Z):
-#         # Z: (B, C, L, D)
-        
-#         # 1. 计算均值中心
-#         z_mean = Z.mean(dim=2, keepdim=True) # (B, C, 1, D)
-        
-#         # 2. 计算偏差绝对值
-#         deviation = torch.abs(Z - z_mean) # (B, C, L, D)
-        
-#         # 3. 平均偏差特征
-#         avg_deviation = deviation.mean(dim=2) # (B, C, D)
-        
-#         # 4. 强制正权重投影
-#         # 使用 torch.abs(self.weight) 确保权重永远为正
-#         # 逻辑：加权求和 -> 加上偏置 -> Sigmoid
-#         # 这样 input 变大，score 必然变大，gate 必然变大
-#         score = (avg_deviation * torch.abs(self.weight)).sum(dim=-1, keepdim=True) + self.bias
-        
-#         gate = torch.sigmoid(score) # (B, C, 1)
-        
-#         return gate
-
 
 class RevIN(nn.Module):
     """
@@ -179,15 +132,13 @@ class CrossPhaseRoutingLayer(nn.Module):
             num_heads,
         )
 
-        # Post-attention residual + LayerNorm + MLP
-        self.norm1 = nn.LayerNorm(latent_dim)
-        self.norm2 = nn.LayerNorm(latent_dim)
         self.mlp = nn.Sequential(
             nn.Linear(latent_dim, 4 * latent_dim),
             nn.GELU(),
             nn.Linear(4 * latent_dim, latent_dim),
         )
 
+        self.latent_revin_1 = LatentRevIN(num_features=latent_dim)
         self.dropout_layer = nn.Dropout(dropout)
 
     def forward(self, Z):  # Z: (B, C, L, D)
@@ -206,7 +157,6 @@ class CrossPhaseRoutingLayer(nn.Module):
                 pe = expanded_pe[:L, :].unsqueeze(0).expand(B * C, -1, -1)
             x = x + pe
             x = self.pos_dropout(x)
-
         # Stage 1: routers aggregate token information
         batch_router = self.router.unsqueeze(0).expand(B * C, -1, -1)  # (BC, R, D)
         router_buffer, _ = self.router_sender(batch_router, x, x, attn_mask=None)
@@ -216,14 +166,15 @@ class CrossPhaseRoutingLayer(nn.Module):
             x, router_buffer, router_buffer, attn_mask=None
         )
 
-        # Residual + LayerNorm
+        # Residual
         out = x + self.dropout_layer(router_receive)
-        out = self.norm1(out)
 
-        # MLP block + Residual + LayerNorm
+        out, stats = self.latent_revin_1(out, mode='norm')
+
+        # MLP block + Residual
         mlp_out = self.mlp(out)
         out = out + self.dropout_layer(mlp_out)
-        out = self.norm2(out)
+        out = self.latent_revin_1(out, mode='denorm', stats=stats)
 
         # Restore shape back to (B, C, L, D)
         out = out.view(B, C, L, D)
@@ -247,7 +198,6 @@ class PhaseEmbedding(nn.Module):
     ):
         super().__init__()
         self.use_mlp = use_mlp
-        self.norm = nn.LayerNorm(latent_dim)
         if use_mlp:
             self.projection = nn.Sequential(
                 nn.Linear(p_in, hidden),
@@ -259,45 +209,73 @@ class PhaseEmbedding(nn.Module):
             self.projection = nn.Linear(p_in, latent_dim)
 
     def forward(self, phase_series):  # (B, C, L, P_in)
-        return self.norm(self.projection(phase_series))
+        return self.projection(phase_series)
 
 
 
 
 class PhasePredictor(nn.Module):
-    """Maps latent features to the desired number of output phase steps (P_out).
-
-    By default this is a single linear layer with optional dropout. An optional
-    small MLP can be enabled via configuration, but the default matches the
-    original implementation (use_mlp=False).
     """
-    
-    def __init__(self, p_out: int, latent_dim: int, hidden: int, use_mlp: bool = False, dropout: float = 0.0):
+    Input : z (B, C, L, latent_dim)
+    Output: (B, C, L, p_out)
+
+    New behavior:
+      flatten (L, latent_dim) -> (L*latent_dim)
+      map to (L*p_out)
+      reshape back to (L, p_out)
+    """
+
+    def __init__(
+        self,
+        p_out: int,
+        latent_dim: int,
+        seq_len: int,          # <-- 新增：L
+        hidden: int,
+        use_mlp: bool = False,
+        dropout: float = 0.0,
+    ):
         super().__init__()
         self.p_out = p_out
+        self.latent_dim = latent_dim
+        self.seq_len = seq_len
         self.use_mlp = use_mlp
-        
+
+        in_dim = seq_len * latent_dim
+        out_dim = seq_len * p_out
+
         if use_mlp:
             self.decoder = nn.Sequential(
-                nn.Linear(latent_dim, hidden),
+                nn.Linear(in_dim, hidden),
                 nn.ReLU(),
                 nn.Dropout(dropout) if dropout > 0.0 else nn.Identity(),
-                nn.Linear(hidden, p_out)
+                nn.Linear(hidden, out_dim),
             )
+            self.dropout_layer = nn.Identity()
         else:
-            self.decoder = nn.Linear(latent_dim, p_out)
+            self.decoder = nn.Linear(in_dim, out_dim)
             self.dropout_layer = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
-        
+
     def forward(self, z):
         """
-        Input: z (B, C, L, latent_dim)
-        Output: (B, C, L, p_out)
+        z: (B, C, L, latent_dim)
+        -> flatten L & latent_dim
+        -> linear/mlp
+        -> reshape back to (B, C, L, p_out)
         """
-        if self.use_mlp:
-            return self.decoder(z)
-        else:
-            z = self.dropout_layer(z)
-            return self.decoder(z)
+        B, C, L, D = z.shape
+        if L != self.seq_len or D != self.latent_dim:
+            raise ValueError(f"Expected (L, latent_dim)=({self.seq_len},{self.latent_dim}), got ({L},{D})")
+
+        # (B, C, L, D) -> (B*C, L*D)
+        x = z.reshape(B * C, L * D)
+        x = self.dropout_layer(x)
+
+        # (B*C, L*p_out)
+        y = self.decoder(x)
+
+        # -> (B, C, L, p_out)
+        y = y.reshape(B, C, L, self.p_out)
+        return y
 
 class CrossPhaseRoutingUnit(nn.Module):
     """Routing unit with optional linear in/out projections around cross-phase routing.
@@ -339,7 +317,6 @@ class CrossPhaseRoutingUnit(nn.Module):
             # Linear in-projection from P_in to latent_dim; include LayerNorm to match PhaseEmbedding(use_mlp=False)
             self.in_proj = nn.Sequential(
                 nn.Linear(num_periods_input, latent_dim),
-                nn.LayerNorm(latent_dim),
             )
         else:
             self.in_proj = None
@@ -384,82 +361,6 @@ class CrossPhaseRoutingUnit(nn.Module):
         else:
             y_phase_steps = None
 
-        return z, y_phase_steps
-
-
-class PhaseFormerBlock(nn.Module):
-    """Legacy block kept for reference and minimal disruption of imports.
-
-    It represents a single layer of the original design: Encoder -> Interaction -> Decoder.
-    The new implementation uses top-level embedding and predictor with routing units
-    in between. This class is unused in the new data path but preserved to avoid
-    breaking external references.
-    """
-
-    def __init__(
-        self,
-        num_periods_input: int,
-        num_periods_output: int,
-        latent_dim: int,
-        phase_encoder_hidden: int,
-        predictor_hidden: int,
-        phase_attn_heads: int,
-        phase_attn_dropout: float,
-        phase_attn_use_relpos: bool,
-        period_len: int,
-        phase_attn_window=None,
-        phase_attention_dim=None,
-        phase_num_routers: int = 8,
-        phase_use_pos_embed: bool = False,
-        phase_pos_dropout: float = 0.0,
-        phase_encoder_use_mlp: bool = False,
-        phase_encoder_dropout: float = 0.0,
-        predictor_use_mlp: bool = False,
-        predictor_dropout: float = 0.0,
-    ):
-        super().__init__()
-
-        self.encoder = PhaseEmbedding(
-            p_in=num_periods_input,
-            latent_dim=latent_dim,
-            hidden=phase_encoder_hidden,
-            use_mlp=phase_encoder_use_mlp,
-            dropout=phase_encoder_dropout,
-        )
-
-        self.interact = CrossPhaseRoutingLayer(
-            latent_dim=latent_dim,
-            num_routers=phase_num_routers,
-            num_heads=phase_attn_heads,
-            dropout=phase_attn_dropout,
-            use_relpos=phase_attn_use_relpos,
-            period_len=period_len,
-            window_size=phase_attn_window,
-            attention_dim=phase_attention_dim,
-            use_pos_embed=phase_use_pos_embed,
-            pos_dropout=phase_pos_dropout,
-        )
-
-        self.decoder = PhasePredictor(
-            p_out=num_periods_output,
-            latent_dim=latent_dim,
-            hidden=predictor_hidden,
-            use_mlp=predictor_use_mlp,
-            dropout=predictor_dropout,
-        )
-
-    def forward(self, phase_series, z_prev=None):
-        # phase_series: (B, C, L, P_in)
-        # z_prev: (B, C, L, D) or None
-        z_curr = self.encoder(phase_series)  # (B, C, L, D)
-        if z_prev is not None:
-            # residual aggregation across layers
-            z = z_prev + z_curr
-        else:
-            z = z_curr
-
-        z = self.interact(z)
-        y_phase_steps = self.decoder(z)  # (B, C, L, P_out)
         return z, y_phase_steps
 
 
@@ -588,21 +489,13 @@ class Model(nn.Module):
             p_out=self.num_periods_output,
             latent_dim=self.latent_dim,
             hidden=self.predictor_hidden,
+            seq_len=self.period_len,
             use_mlp=getattr(configs, "predictor_use_mlp", False),
             dropout=getattr(configs, "predictor_dropout", 0.0),
         )
 
         # Cache for RevIN stats from the last encode call
         self._last_revin_stats = None
-
-        self.trend_projector = PhaseAwareTrend(
-            p_in=self.num_periods_input,
-            p_out=self.num_periods_output,
-            num_phases=self.period_len,
-            rank=32,
-        )
-        self.main_branch_gate = DeviationAwareGating(channels=self.enc_in, latent_dim=self.latent_dim, reduction_ratio=2)
-        self._cur_phase_series = None
 
     # phase rearrangement helpers
     @staticmethod
@@ -663,7 +556,6 @@ class Model(nn.Module):
         # 3) Split to periods and phase view
         x_periods = x.view(B, C, num_periods_input, self.period_len)  # (B, C, P_in, L)
         phase_series = self._to_phase_series(x_periods)  # (B, C, L, P_in)
-        self._cur_phase_series = phase_series  # for trend projection in decode
 
         # 4) Embedding
         Z = self.embedding(phase_series)
@@ -694,21 +586,13 @@ class Model(nn.Module):
         Z = H_in.view(B, C, L, D)
         # Predictor path identical to original forward
         y_phase_steps = self.predictor(Z)  # (B, C, L, P_out)
-
-        gate_val = self.main_branch_gate(Z)  # (B, C, 1)
-        y_phase_trend = self.trend_projector(self._cur_phase_series)  # (B, C, L, P_out)
-        y_phase_steps = y_phase_steps * gate_val.unsqueeze(-1) + y_phase_trend
-
-        # torch.save(self._cur_phase_series, "_cur_phase_series")
-        # torch.save(y_phase_trend, "y_phase_trend")
-        # torch.save(gate_val, "gate_val")
-
         y_periods = self._from_phase_steps_to_periods(y_phase_steps)  # (B, C, P_out, L)
         y_full = y_periods.reshape(B, C, -1)[..., : self.pred_len]  # (B, C, pred_len)
         y_hat = y_full.permute(0, 2, 1).contiguous()  # (B, pred_len, C)
         # Denormalize if RevIN was used during encode
         if getattr(self, "use_revin", False) and self._last_revin_stats is not None:
             y_hat = self.revin.denormalize(y_hat, self._last_revin_stats)
-        torch.save(y_hat,"y_hat")
         return y_hat
+
+
 
