@@ -33,6 +33,5 @@ python run.py \
     --batch_size 32 \
     --learning_rate 0.001 \
     --seed 2021 \
-    --no-use_revin \
-    --des "PhaseFormer_Weather_192-96" \
+    --des "NewPhaseFormerRevIN_Weather_192-96" \
     --log_root "./logs/PhaseFormer/"

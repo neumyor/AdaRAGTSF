@@ -245,6 +245,22 @@ def _add_model_specific_arguments(parser):
         ],
     )
 
+    # ConcatRA参数组
+    register_group(
+        "ConcatRA",
+        "concatra",
+        [
+            dict(
+                name="local_stat_tail_steps",
+                kwargs=dict(
+                    type=int,
+                    default=0,
+                    help="If >0, use only the last N steps of input for local mean/std calculation in ConcatRA; 0 means use all steps.",
+                ),
+            ),
+        ],
+    )
+
     register_group(
         "ConcatGateRA",
         "concatgatera",

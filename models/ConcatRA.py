@@ -67,7 +67,14 @@ class Model(nn.Module):
         if not 0.0 <= self.future_drop_prob <= 1.0:
             raise ValueError("future_drop_prob must be between 0 and 1")
 
-        self.concat_total_len = self.seq_len
+        # 新增：local mean/std 计算时的末尾步长参数
+        self.local_stat_tail_steps = int(getattr(configs, "local_stat_tail_steps", 0))  # 0表示用全序列
+        if self.local_stat_tail_steps < 0:
+            raise ValueError("local_stat_tail_steps must be >= 0")
+
+        # Concatenate neighbor-derived context (future) with the current history along the time axis.
+        # self.concat_total_len = self.seq_len + self.pred_len
+        self.concat_total_len = 336
 
         self.use_nearby_emphasis = bool(getattr(configs, "use_nearby_emphasis", True))
         nearby_last_values = int(getattr(configs, "nearby_last_values", 32))
@@ -128,12 +135,12 @@ class Model(nn.Module):
                 seq_len=rb_config["seq_len"],
             )
 
-        rb = RetrievalBuilder(rb_config, model=encoder_model)
-        rb.build_if_needed(train_data, valid_data, test_data)
+        # rb = RetrievalBuilder(rb_config, model=encoder_model)
+        # rb.build_if_needed(train_data, valid_data, test_data)
 
-        self.kb_dict = rb.kb_dict or {}
-        self.retrieval_dict = rb.retrieval_dict or {}
-        self._split_time_pairs = rb._split_time_pairs or {}
+        # self.kb_dict = rb.kb_dict or {}
+        # self.retrieval_dict = rb.retrieval_dict or {}
+        # self._split_time_pairs = rb._split_time_pairs or {}
         self._prepared = True
 
     def forecast(
@@ -152,61 +159,79 @@ class Model(nn.Module):
         batch_size, seq_len, channels = x_in.shape
         device = x_in.device
 
-        local_mean = x_in.mean(dim=1)
-        local_std = x_in.std(dim=1).clamp_min(self.normalize_eps)
+        # 新增：决定local mean/std的计算范围
+        if self.local_stat_tail_steps > 0 and self.local_stat_tail_steps < seq_len:
+            x_stat = x_in[:, -self.local_stat_tail_steps:, :]
+        else:
+            x_stat = x_in
 
-        nn_store = self.retrieval_dict.get(mode, {}).get("nn_time_idx")
-        if nn_store is None:
-            raise RuntimeError(f"ConcatRA: retrieval_dict for split {mode} is missing")
+        # nn_store = self.retrieval_dict.get(mode, {}).get("nn_time_idx")
+        # if nn_store is None:
+        #     raise RuntimeError(f"ConcatRA: retrieval_dict for split {mode} is missing")
 
-        train_vals: torch.Tensor = self.kb_dict["train"]["values"]
-        train_fut: torch.Tensor = self.kb_dict["train"]["futures"]
+        # train_vals: torch.Tensor = self.kb_dict["train"]["values"]
+        # train_fut: torch.Tensor = self.kb_dict["train"]["futures"]
 
-        idx_b_np = index.detach().cpu().numpy().astype(np.int64)
-        nn_idx_list = [nn_store[c, idx_b_np, :] for c in range(channels)]
-        nn_idx_all = np.stack(nn_idx_list, axis=0)
-        nn_idx_t = torch.from_numpy(nn_idx_all.astype(np.int64))
-        nn_idx_clamped = nn_idx_t.clamp(min=0)
+        # idx_b_np = index.detach().cpu().numpy().astype(np.int64)
+        # nn_idx_all = np.stack([nn_store[c, idx_b_np, :] for c in range(channels)], axis=0)
+        # nn_idx_clamped = torch.from_numpy(nn_idx_all.astype(np.int64)).clamp(min=0)
 
         x_concat = torch.zeros((batch_size, self.concat_total_len, channels), dtype=torch.float32, device=device)
-        neighbor_hist_raw: Optional[torch.Tensor] = None
-        neighbor_fut_raw: Optional[torch.Tensor] = None
-        
-        if return_neighbors:
-            neighbor_hist_raw = torch.zeros((batch_size, seq_len, channels), dtype=torch.float32, device=device)
-            neighbor_fut_raw = torch.zeros((batch_size, self.pred_len, channels), dtype=torch.float32, device=device)
-        concat_mean = torch.zeros((batch_size, channels), dtype=torch.float32, device=device)
-        concat_std = torch.zeros((batch_size, channels), dtype=torch.float32, device=device)
+        # neighbor_hist_raw: Optional[torch.Tensor] = None
+        # neighbor_fut_raw: Optional[torch.Tensor] = None
 
-        for c in range(channels):
-            nn_idx_c = nn_idx_clamped[c]
-            nbr_hist_full = train_vals[nn_idx_c.view(-1), :, c].view(batch_size, self.topk, seq_len)
-            nbr_hist = nbr_hist_full[:, 0, :].to(device)
-            nbr_fut_full = train_fut[nn_idx_c.view(-1), :, c].view(batch_size, self.topk, self.pred_len)
-            nbr_fut = nbr_fut_full[:, 0, :].to(device)
+        # if return_neighbors:
+        #     neighbor_hist_raw = torch.zeros((batch_size, seq_len, channels), dtype=torch.float32, device=device)
+        #     neighbor_fut_raw = torch.zeros((batch_size, self.pred_len, channels), dtype=torch.float32, device=device)
+        # Align cached KB tensors to (channels, samples, length) so a single gather covers all channels/batch.
+        # train_hist = train_vals.permute(2, 0, 1).contiguous()
+        # train_fut_perm = train_fut.permute(2, 0, 1).contiguous()
 
-            cur_hist = x_in[:, :, c]
+        # idx_hist = nn_idx_clamped.view(channels, -1)
+        # hist_idx_exp = idx_hist.unsqueeze(-1).expand(-1, -1, seq_len)
+        # nbr_hist = torch.gather(train_hist, 1, hist_idx_exp).view(channels, batch_size, self.topk, seq_len)
 
-            combined = torch.cat([cur_hist, nbr_fut], dim=1)
-            combined_mean = combined.mean(dim=1)
-            combined_std = combined.std(dim=1).clamp_min(self.normalize_eps)
-            concat_mean[:, c] = combined_mean
-            concat_std[:, c] = combined_std
+        # idx_fut = nn_idx_clamped.view(channels, -1)
+        # fut_idx_exp = idx_fut.unsqueeze(-1).expand(-1, -1, self.pred_len)
+        # nbr_fut = torch.gather(train_fut_perm, 1, fut_idx_exp).view(channels, batch_size, self.topk, self.pred_len)
 
-            mean_c = local_mean[:, c].unsqueeze(1)
-            std_c = local_std[:, c].unsqueeze(1)
-            x_concat[:, :, c] = (cur_hist - mean_c) / std_c
+        # Bring gathered neighbor tensors to (batch, channels, length) to mirror local statistics.
+        # nbr_hist_first = nbr_hist[:, :, 0, :].to(device).permute(1, 0, 2).contiguous()
+        # nbr_fut_first = nbr_fut[:, :, 0, :].to(device).permute(1, 0, 2).contiguous()
 
-            if return_neighbors and neighbor_hist_raw is not None and neighbor_fut_raw is not None:
-                neighbor_hist_raw[:, :, c] = nbr_hist
-                neighbor_fut_raw[:, :, c] = nbr_fut
+        # Per-sample/channel statistics shared across all timesteps in the future window.
+        local_mean = x_stat.mean(dim=1)
+        local_std = x_stat.std(dim=1).clamp_min(self.normalize_eps)
+        # hist_mean = nbr_hist_first.mean(dim=-1)
+        # hist_std = nbr_hist_first.std(dim=-1).clamp_min(self.normalize_eps)
+        # fut_mean = nbr_fut_first.mean(dim=-1)
+        # fut_std = nbr_fut_first.std(dim=-1).clamp_min(self.normalize_eps)
 
-        y_hat = self.model.forward(x_concat)
-        y_hat = y_hat * concat_std.unsqueeze(1) + concat_mean.unsqueeze(1)
+        mean_shift = local_mean
+        std_shift = local_std
 
-        if return_neighbors:
-            assert neighbor_hist_raw is not None and neighbor_fut_raw is not None
-            return y_hat, neighbor_hist_raw, neighbor_fut_raw
+        # Normalize tensors so concatenation feeds comparable distributions into the backbone.
+        cur_hist = x_in.permute(0, 2, 1)
+        normalized_cur = (cur_hist - local_mean.unsqueeze(-1)) / local_std.unsqueeze(-1)
+        normalized_cur_time_major = normalized_cur.permute(0, 2, 1)
+
+        # normalized_neighbor_fut = (nbr_fut_first - fut_mean.unsqueeze(-1)) / fut_std.unsqueeze(-1)
+        # normalized_neighbor_fut_time_major = normalized_neighbor_fut.permute(0, 2, 1)
+
+        # Layout: [neighbor future (pred_len), current history (seq_len)].
+        # x_concat[:, : self.pred_len, :].copy_(normalized_neighbor_fut_time_major)
+        x_concat = normalized_cur_time_major
+
+        # if return_neighbors and neighbor_hist_raw is not None and neighbor_fut_raw is not None:
+        #     neighbor_hist_raw.copy_(nbr_hist_first.permute(0, 2, 1))
+        #     neighbor_fut_raw.copy_(nbr_fut_first.permute(0, 2, 1))
+
+        y_hat = self.model.forward(x_concat[:, -336:, :])
+        y_hat = y_hat * std_shift.unsqueeze(1) + mean_shift.unsqueeze(1)
+
+        # if return_neighbors:
+        #     assert neighbor_hist_raw is not None and neighbor_fut_raw is not None
+        #     return y_hat, neighbor_hist_raw, neighbor_fut_raw
 
         return y_hat
 
