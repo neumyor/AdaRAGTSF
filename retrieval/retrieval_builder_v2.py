@@ -438,7 +438,33 @@ class _NeighborInspector:
 
 class RetrievalBuilder:
     def __init__(self, retrieval_builder_config: Dict[str, Any], model: Any) -> None:
-        """Create a RetrievalBuilder from a single config dict and a model instance."""
+        """Create a RetrievalBuilder from a single config dict and a model instance.
+
+        Parameters
+        ----------
+        retrieval_builder_config: Dict[str, Any]
+            Configuration blob controlling every stage of the retrieval pipeline.
+            Required keys:
+              * seq_len: int, encoder history window length.
+              * pred_len: int, decoder horizon length used to build futures tensors.
+              * channels: int or List[int]; total channels to keep or explicit indices.
+              * signature: str, unique cache namespace (prevents collisions between runs).
+            Optional keys (defaults shown in parentheses):
+              * hidden_dim: int (from model.hidden_dim if omitted) target embedding width.
+              * topk: int (5) number of neighbors stored per query.
+              * kb_stride: int (1) downsampling factor for the train knowledge base.
+              * retriever_index_params: Dict ({"index": "flat"}) FAISS index settings.
+              * normalize_embeddings: bool (False) enables per-channel z-score on embeddings.
+              * normalize_eps: float (1e-6) numerical guard for normalization.
+              * retrieval_target: str ("values") choose between values or futures for indexing.
+              * max_encode_batch: int (2048) upper bound for encode chunk size.
+              * cache_dir: str ("./cache/retrieval") root directory for persisted artifacts.
+              * additional_signature: str ("") optional suffix baked into derived signature logs.
+              * embedding_model: Dict configuration for `build_embedding_model` when `model` is None.
+        model: Any
+            Backbone exposing `.encode(torch.Tensor) -> torch.Tensor`. If None, an embedding
+            model will be instantiated from `embedding_model` config above.
+        """
 
         self.config = dict(retrieval_builder_config or {})
         self.model = model
@@ -464,9 +490,7 @@ class RetrievalBuilder:
                 raise ValueError('RetrievalBuilder requires either a model instance or embedding_model config')
             self.model = build_embedding_model(dict(embedding_cfg), seq_len=self.seq_len)
 
-        model_hidden = getattr(self.model, 'hidden_dim', None)
-        if model_hidden is None:
-            raise ValueError('hidden_dim must be provided in config or as model.hidden_dim')
+        model_hidden = self.model.hidden_dim
         self.hidden_dim = int(model_hidden)
 
         signature = self.config.get('signature')

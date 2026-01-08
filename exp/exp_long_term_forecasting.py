@@ -31,6 +31,7 @@ RETRIEVAL_MODELS = {
     "ConcatRA",
     "ConcatGateRA",
     "CycleNet",
+    "PosEmbRA",
 }
 
 warnings.filterwarnings('ignore')
@@ -428,7 +429,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
 #         return self.model
         return best_model
 
-    def test(self, setting, test=0):
+    def test(self, setting, test=1):
         # Prefer using the cached test/validation dataset/loader from _build_model; fallback if absent
         test_data = getattr(self, 'test_data', None)
         test_loader = getattr(self, 'test_loader', None)

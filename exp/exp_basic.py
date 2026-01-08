@@ -7,6 +7,9 @@ from models import ConcatRetrievalRA
 from models import ConcatRA
 from models import ConcatGateRA
 from models import xLSTMMixer
+from models import PosEmbRA
+from models import DLinear
+from models import PatchTST
 
 
 class Exp_Basic(object):
@@ -20,6 +23,9 @@ class Exp_Basic(object):
             'ConcatRA': ConcatRA,
             'ConcatGateRA': ConcatGateRA,
             'xLSTMMixer': xLSTMMixer,
+            'PosEmbRA': PosEmbRA,
+            'DLinear': DLinear,
+            'PatchTST': PatchTST,
         }
 
         self.device = self._acquire_device()

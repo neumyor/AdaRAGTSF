@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")")"
+cd "$PROJECT_ROOT"
+
+DATASETS=(weather traffic electricity)
+
+declare -A ROOT_PATHS=(
+  [weather]="./data/weather/"
+  [traffic]="./data/traffic/"
+  [electricity]="./data/electricity/"
+)
+
+declare -A DATA_FILES=(
+  [weather]="weather.csv"
+  [traffic]="traffic.csv"
+  [electricity]="electricity.csv"
+)
+
+declare -A CHANNEL_DIM=(
+  [weather]=21
+  [traffic]=30
+  [electricity]=30
+)
+
+declare -A CHANNEL_LIMITS=(
+  [weather]=-1
+  [traffic]=30
+  [electricity]=30
+)
+
+LOG_ROOT="./logs/DLinear_sweep"
+mkdir -p "$LOG_ROOT"
+
+for dataset in "${DATASETS[@]}"; do
+  exp_name="dlinear_${dataset}_sl512_pl96"
+  cmd=(python run.py
+    --task_name long_term_forecast
+    --is_training 1
+    --model DLinear
+    --data custom
+    --root_path "${ROOT_PATHS[$dataset]}"
+    --data_path "${DATA_FILES[$dataset]}"
+    --features M
+    --target OT
+    --freq h
+    --enc_in "${CHANNEL_DIM[$dataset]}"
+    --dec_in "${CHANNEL_DIM[$dataset]}"
+    --c_out "${CHANNEL_DIM[$dataset]}"
+    --seq_len 512
+    --label_len 48
+    --pred_len 96
+    --train_epochs 10
+    --batch_size 32
+    --learning_rate 0.001
+    --log_root "$LOG_ROOT/${dataset}"
+    --des "$exp_name"
+  )
+
+  if [[ "${CHANNEL_LIMITS[$dataset]}" -gt 0 ]]; then
+    cmd+=(--channel_limit "${CHANNEL_LIMITS[$dataset]}")
+  fi
+
+  echo "[Run] Model=DLinear Dataset=${dataset}"
+  "${cmd[@]}"
+done

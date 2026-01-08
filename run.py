@@ -157,7 +157,6 @@ def _add_model_specific_arguments(parser):
                 name="use_nearby_emphasis",
                 kwargs=dict(
                     action=BooleanOptionalAction,
-                    default=True,
                     help="Use NearbyEmphasisModel for retrieval encoding; --no-use_nearby_emphasis switches to IdentityModel",
                 ),
             ),
@@ -273,6 +272,68 @@ def _add_model_specific_arguments(parser):
                     help="Probability of injecting retrieved neighbors during training for ConcatGateRA",
                 ),
             ),
+        ],
+    )
+
+    register_group(
+        "PosEmbRA",
+        "posembra",
+        [
+            dict(
+                name="norm_strategy",
+                kwargs=dict(
+                    type=str,
+                    default="hist_norm_align",
+                    choices=[
+                        "hist_norm_align",
+                        "hist_norm_concat",
+                        "hist_raw_fut_match_hist",
+                    ],
+                    help="Normalization strategy for concatenated neighbor/history in PosEmbRA",
+                ),
+            ),
+            dict(
+                name="use_topk_mean",
+                kwargs=dict(
+                    type=int,
+                    default=None,
+                    help="Number of top neighbors averaged after retrieval (defaults to --topk when omitted)",
+                ),
+            ),
+            dict(
+                name="seg_embed_type",
+                kwargs=dict(
+                    type=str,
+                    default="fixed",
+                    choices=["fixed", "learnable", "none"],
+                    help="Segment embedding type for PosEmbRA (fixed vs learnable)",
+                ),
+            ),
+            dict(
+                name="no_reference_ratio",
+                kwargs=dict(
+                    type=float,
+                    default=0.0,
+                    help="Probability of zeroing retrieved neighbor futures during training",
+                ),
+            ),
+            dict(
+                name="retrieval_type",
+                kwargs=dict(
+                    type=str,
+                    default="full_sequence",
+                    choices=["full_sequence", "tail_focus", "pacf"],
+                    help="Retrieval embedding type for PosEmbRA",
+                ),
+            ),
+            dict(
+                name="retrieval_tail_length",
+                kwargs=dict(
+                    type=int,
+                    default=32,
+                    help="Tail length for 'tail_focus' retrieval embedding in PosEmbRA",
+                ),
+            )
         ],
     )
 
@@ -950,7 +1011,7 @@ def _add_model_specific_arguments(parser):
                 ),
             ),
             dict(
-                name="backcast",
+                name="xlstm_backcast",
                 kwargs=dict(
                     action=BooleanOptionalAction,
                     default=True,
@@ -958,7 +1019,7 @@ def _add_model_specific_arguments(parser):
                 ),
             ),
             dict(
-                name="packing",
+                name="xlstm_packing",
                 kwargs=dict(
                     type=int,
                     default=1,
@@ -966,7 +1027,7 @@ def _add_model_specific_arguments(parser):
                 ),
             ),
             dict(
-                name="backbone",
+                name="xlstm_backbone",
                 kwargs=dict(
                     type=str,
                     default="nlinear",
@@ -974,7 +1035,7 @@ def _add_model_specific_arguments(parser):
                 ),
             ),
             dict(
-                name="decomposition_kernel",
+                name="xlstm_decomposition_kernel",
                 kwargs=dict(
                     type=int,
                     default=25,
@@ -982,7 +1043,7 @@ def _add_model_specific_arguments(parser):
                 ),
             ),
             dict(
-                name="ablation_mode",
+                name="xlstm_ablation_mode",
                 kwargs=dict(
                     type=str,
                     default="full",

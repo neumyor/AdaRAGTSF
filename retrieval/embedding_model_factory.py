@@ -1,9 +1,14 @@
 """Factory utilities for retrieval embedding models with explicit hidden dims."""
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, Sequence
+from types import SimpleNamespace
+from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 
+import numpy as np
 import torch
+from statsmodels.tsa.stattools import acf as sm_acf
+
+from data_provider.data_factory import data_provider
 
 
 class _BaseEmbedding(torch.nn.Module):
@@ -30,14 +35,13 @@ class TailFocusEmbedding(_BaseEmbedding):
     def __init__(self, seq_len: int, keep_steps: int) -> None:
         if keep_steps <= 0:
             raise ValueError("keep_steps must be positive for TailFocusEmbedding")
-        super().__init__(hidden_dim=seq_len)
+        super().__init__(hidden_dim=keep_steps)
+        assert keep_steps <= seq_len, "keep_steps cannot exceed seq_len"
         self.keep_steps = int(keep_steps)
 
     def encode(self, x: torch.Tensor) -> torch.Tensor:
         keep = min(self.keep_steps, x.shape[-1])
-        zeros = torch.zeros_like(x)
-        zeros[:, :, -keep:] = x[:, :, -keep:]
-        return zeros.to(torch.float32)
+        return x[:, :, -keep:]
 
 
 class StepSubsetEmbedding(_BaseEmbedding):
@@ -55,6 +59,148 @@ class StepSubsetEmbedding(_BaseEmbedding):
     def encode(self, x: torch.Tensor) -> torch.Tensor:
         gathered = torch.index_select(x, dim=2, index=self.indices)
         return gathered.to(torch.float32)
+
+
+class PACFEmbedding(_BaseEmbedding):
+    """Per-channel ACF top-K selector with optional magnitude weighting."""
+
+    def __init__(
+        self,
+        seq_len: int,
+        data_config: Dict[str, Any],
+        top_k: int = 8,
+        use_weights: bool = True,
+        max_lag: Optional[int] = None,
+    ) -> None:
+        super().__init__(hidden_dim=seq_len)
+        if not isinstance(data_config, dict) or not data_config:
+            raise ValueError("PACFEmbedding requires a non-empty data_config dictionary")
+        self.seq_len = int(seq_len)
+        self.top_k = max(1, int(top_k))
+        self.use_weights = bool(use_weights)
+        self.max_lag = max_lag
+        args_ns = self._build_data_args(data_config)
+        dataset, _ = data_provider(args_ns, flag=data_config.get('split', 'train'))
+        series_matrix = np.asarray(dataset.data_x, dtype=np.float64)
+        if series_matrix.ndim != 2:
+            raise ValueError("Expected dataset.data_x to be 2D (time, channel)")
+        self.num_channels = series_matrix.shape[1]
+        mask = np.zeros((self.num_channels, self.seq_len), dtype=np.float32)
+        channel_indices = []
+        channel_weights = []
+        for channel_idx in range(self.num_channels):
+            channel_series = series_matrix[:, channel_idx]
+            detect_lag = self._resolve_max_lag(channel_series.shape[0])
+            acf_vals = self._safe_acf(channel_series, detect_lag)
+            positions, weights = self._select_positions(acf_vals)
+            actual_len = positions.size
+            if actual_len:
+                mask[channel_idx, positions] = 1.0
+            if actual_len < self.top_k:
+                pad_len = self.top_k - actual_len
+                pad_pos = np.full(pad_len, self.seq_len - 1, dtype=np.int64)
+                pad_w = np.zeros(pad_len, dtype=np.float64)
+                positions = np.concatenate([positions, pad_pos], axis=0)
+                weights = np.concatenate([weights, pad_w], axis=0)
+            elif actual_len > self.top_k:
+                positions = positions[: self.top_k]
+                weights = weights[: self.top_k]
+            channel_indices.append(positions)
+            weight_base = weights if self.use_weights else np.ones_like(weights)
+            channel_weights.append(weight_base)
+        indices_arr = np.stack(channel_indices, axis=0)
+        weights_arr = np.stack(channel_weights, axis=0)
+        self.register_buffer('active_mask', torch.from_numpy(mask))
+        self.register_buffer('indices', torch.from_numpy(indices_arr).long())
+        self.register_buffer('weights', torch.from_numpy(weights_arr).float())
+
+    @staticmethod
+    def _build_data_args(data_config: Dict[str, Any]) -> SimpleNamespace:
+        required = {'data', 'root_path', 'data_path'}
+        missing = sorted(required - data_config.keys())
+        if missing:
+            raise KeyError(f"data_config missing required keys: {missing}")
+        args_dict = dict(data_config)
+        seq_len_override = args_dict.pop('seq_len_override', None)
+        seq_len_value = args_dict.get('seq_len', seq_len_override)
+        if seq_len_value is None:
+            raise ValueError('seq_len must be provided in data_config or via seq_len_override')
+        args_dict['seq_len'] = int(seq_len_value)
+        defaults = {
+            'label_len': args_dict.get('label_len', 0),
+            'pred_len': args_dict.get('pred_len', 1),
+            'features': args_dict.get('features', 'MS'),
+            'target': args_dict.get('target', 'OT'),
+            'freq': args_dict.get('freq', 'h'),
+            'embed': args_dict.get('embed', 'timeF'),
+            'batch_size': args_dict.get('batch_size', 1),
+            'num_workers': args_dict.get('num_workers', 0),
+            'augmentation_ratio': args_dict.get('augmentation_ratio', 0.0),
+            'channel_limit': args_dict.get('channel_limit', -1),
+        }
+        for key, value in defaults.items():
+            args_dict.setdefault(key, value)
+        return SimpleNamespace(**args_dict)
+
+    def _resolve_max_lag(self, series_length: int) -> int:
+        upper = self.seq_len - 1
+        if upper <= 0:
+            raise ValueError('seq_len must be at least 2 for PACFEmbedding')
+        if self.max_lag is None:
+            max_lag = upper
+        else:
+            max_lag = min(int(self.max_lag), upper)
+        return max(1, min(max_lag, series_length - 1))
+
+    def _safe_acf(self, series: np.ndarray, nlags: int) -> np.ndarray:
+        try:
+            values = sm_acf(series, nlags=nlags, fft=True, missing='raise')
+        except Exception:
+            values = np.zeros(nlags + 1, dtype=np.float64)
+            values[0] = 1.0
+        return np.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
+
+    def _select_positions(self, acf_vals: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        if acf_vals.size <= 1:
+            candidate_lags = np.array([1], dtype=np.int64)
+            weights = np.array([1.0], dtype=np.float64)
+        else:
+            lags = np.arange(1, acf_vals.shape[0], dtype=np.int64)
+            scores = np.abs(acf_vals[1:])
+            order = np.argsort(-scores)
+            candidate_lags = lags[order][: self.top_k]
+            weights = scores[order][: self.top_k]
+        positions = self.seq_len - candidate_lags
+        valid = (positions >= 0) & (positions < self.seq_len)
+        positions = positions[valid]
+        weights = weights[valid]
+        if positions.size == 0:
+            positions = np.array([self.seq_len - 1], dtype=np.int64)
+            weights = np.array([1.0], dtype=np.float64)
+        order = np.argsort(positions)
+        return positions[order], weights[order]
+
+    def encode(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim != 3:
+            raise ValueError("Expected input tensor of shape (batch, channels, seq_len)")
+        if x.shape[-1] != self.seq_len:
+            raise ValueError(f"Input seq_len {x.shape[-1]} does not match configured {self.seq_len}")
+        if x.shape[1] != self.num_channels:
+            raise ValueError(
+                f"Input channel dimension {x.shape[1]} does not match dataset channels {self.num_channels}"
+            )
+        device = x.device
+        x = x.to(torch.float32)
+        gather_idx = self.indices.to(device)
+        weights = self.weights.to(device)
+        batch_size = x.shape[0]
+        gather_idx = gather_idx.unsqueeze(0).expand(batch_size, -1, -1)
+        weights = weights.unsqueeze(0)
+        subset = torch.gather(x, dim=2, index=gather_idx)
+        weighted_subset = subset * weights
+        out = torch.zeros_like(x)
+        out.scatter_(2, gather_idx, weighted_subset)
+        return out
 
 
 def build_embedding_model(config: Dict[str, Any], seq_len: int) -> torch.nn.Module:
@@ -75,5 +221,17 @@ def build_embedding_model(config: Dict[str, Any], seq_len: int) -> torch.nn.Modu
         if not isinstance(indices, Iterable):
             raise ValueError("step_subset requires 'indices' as an iterable of ints")
         return StepSubsetEmbedding(seq_len=seq_len, indices=indices)
+
+    if model_type == 'pacf':
+        data_config = config.get('data_config')
+        if not isinstance(data_config, dict):
+            raise ValueError("pacf embedding requires a 'data_config' dictionary")
+        return PACFEmbedding(
+            seq_len=seq_len,
+            data_config={**data_config, 'seq_len_override': seq_len},
+            top_k=int(config.get('keep_steps', 32)),
+            use_weights=bool(config.get('use_weights', True)),
+            max_lag=config.get('max_lag'),
+        )
 
     raise ValueError(f"Unsupported embedding model type: {model_type}")

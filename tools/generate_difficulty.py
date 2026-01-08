@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Utility to compute sample-level difficulty scores from forecasting results."""
+"""Utility to compute per-channel and per-sample difficulty scores from forecasting results."""
 
 import argparse
 from pathlib import Path
-from typing import Dict
-
+from typing import Dict, Tuple
+import os, sys
+PROJECT_ROOT = os.getcwd()
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+print(PROJECT_ROOT)
 import numpy as np
+
+from tools.difficulty_utils import min_max_normalize
+from tools.error_metrics_utils import compute_sample_channel_errors
 
 SPLITS = ("train", "val", "test")
 
@@ -53,25 +60,12 @@ def _load_arrays(results_dir: Path, split: str):
     return pred, true, indices
 
 
-def _per_sample_error(pred: np.ndarray, true: np.ndarray, metric: str) -> np.ndarray:
-    diff = pred - true
-    if metric == "mae":
-        errors = np.mean(np.abs(diff), axis=tuple(range(1, diff.ndim)))
-    else:
-        errors = np.mean(diff ** 2, axis=tuple(range(1, diff.ndim)))
-    return errors.astype(np.float32)
+def _summarize_per_sample(channel_scores: np.ndarray) -> np.ndarray:
+    """Aggregate channel-wise difficulties into a per-sample summary."""
 
-
-def _min_max_normalize(values: np.ndarray) -> np.ndarray:
-    if values.size == 0:
-        return values
-    v_min = float(values.min())
-    v_max = float(values.max())
-    if np.isclose(v_min, v_max):
-        return np.zeros_like(values, dtype=np.float32)
-    normalized = (values - v_min) / (v_max - v_min)
-    clipped = np.clip(normalized, 0.0, 1.0)
-    return clipped.astype(np.float32)
+    if channel_scores.ndim != 2:
+        raise ValueError("Channel difficulty tensor must be 2-D for per-sample summary.")
+    return channel_scores.mean(axis=1).astype(np.float32, copy=False)
 
 
 def _save_difficulty(
@@ -79,21 +73,26 @@ def _save_difficulty(
     dataset: str,
     split: str,
     indices: np.ndarray,
-    difficulty: np.ndarray,
-) -> Path:
-    """Persist difficulty arrays using the primary naming scheme."""
+    per_sample_difficulty: np.ndarray,
+    channel_difficulty: np.ndarray,
+) -> Tuple[Path, Path]:
+    """Persist both per-sample summaries and full channel difficulty matrices."""
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    payload = np.stack(
-        [indices.astype(np.int64, copy=False), difficulty.astype(np.float32, copy=False)],
-        axis=1,
-    )
+    idx = indices.astype(np.int64, copy=False).reshape(-1, 1)
+    payload = np.concatenate([idx, per_sample_difficulty.reshape(-1, 1)], axis=1)
 
-    primary = output_dir / f"{dataset}_{split}_phaseformer_difficulty.npy"
-
+    primary = output_dir / f"{dataset}_{split}_error_difficulty.npy"
     np.save(primary, payload)
 
-    return primary
+    channel_payload = output_dir / f"{dataset}_{split}_error_channel_difficulty.npz"
+    np.savez(
+        channel_payload,
+        indices=indices.astype(np.int64, copy=False),
+        channel_difficulty=channel_difficulty.astype(np.float32, copy=False),
+    )
+
+    return primary, channel_payload
 
 
 def main() -> None:
@@ -102,28 +101,32 @@ def main() -> None:
     if not results_dir.exists():
         raise FileNotFoundError(f"Results dir not found: {results_dir}")
 
-    summary: Dict[str, Dict[str, float]] = {}
+    summary: Dict[str, Dict[str, object]] = {}
     for split in SPLITS:
         pred, true, indices = _load_arrays(results_dir, split)
-        errors = _per_sample_error(pred, true, args.metric)
-        difficulty = _min_max_normalize(errors)
-        primary_path = _save_difficulty(
-            args.output_dir, args.dataset, split, indices, difficulty
+        channel_errors = compute_sample_channel_errors(pred, true, args.metric)
+        channel_difficulty = min_max_normalize(channel_errors)
+        difficulty = _summarize_per_sample(channel_difficulty)
+        primary_path, channel_path = _save_difficulty(
+            args.output_dir, args.dataset, split, indices, difficulty, channel_difficulty
         )
         summary[split] = {
-            "min_error": float(errors.min()) if errors.size else 0.0,
-            "max_error": float(errors.max()) if errors.size else 0.0,
-            "min_difficulty": float(difficulty.min()) if difficulty.size else 0.0,
-            "max_difficulty": float(difficulty.max()) if difficulty.size else 0.0,
+            "channel_min": float(channel_difficulty.min()) if channel_difficulty.size else 0.0,
+            "channel_max": float(channel_difficulty.max()) if channel_difficulty.size else 0.0,
+            "sample_min": float(difficulty.min()) if difficulty.size else 0.0,
+            "sample_max": float(difficulty.max()) if difficulty.size else 0.0,
             "file": str(primary_path),
+            "channel_file": str(channel_path),
         }
 
     print("Difficulty files generated:")
     for split, stats in summary.items():
         print(
-            f"  {split}: error[{stats['min_error']:.6f}, {stats['max_error']:.6f}] "
-            f"difficulty[{stats['min_difficulty']:.3f}, {stats['max_difficulty']:.3f}] -> {stats['file']}"
+            f"  {split}: channel difficulty[{stats['channel_min']:.3f}, {stats['channel_max']:.3f}] "
+            f"sample difficulty[{stats['sample_min']:.3f}, {stats['sample_max']:.3f}]"
         )
+        print(f"       summary file -> {stats['file']}")
+        print(f"       channel file -> {stats['channel_file']}")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,42 @@ import torch
 plt.switch_backend('agg')
 
 
+def pretty_print_configs(configs, title="Configs"):
+    """
+    支持 dict / argparse.Namespace / 任意带 __dict__ 的对象
+    自动展开嵌套结构并美观打印
+    """
+
+    def to_dict(obj):
+        if isinstance(obj, dict):
+            return obj
+        if hasattr(obj, "__dict__"):
+            return vars(obj)
+        raise TypeError("configs must be dict or object with __dict__")
+
+    def flatten(d, parent_key=""):
+        items = {}
+        for k, v in d.items():
+            new_key = f"{parent_key}.{k}" if parent_key else str(k)
+            if isinstance(v, dict):
+                items.update(flatten(v, new_key))
+            elif hasattr(v, "__dict__"):
+                items.update(flatten(vars(v), new_key))
+            else:
+                items[new_key] = v
+        return items
+
+    cfg_dict = to_dict(configs)
+    flat_cfg = flatten(cfg_dict)
+
+    max_key_len = max(len(k) for k in flat_cfg.keys())
+
+    print(f"\n{'=' * 20} {title} {'=' * 20}")
+    for k in sorted(flat_cfg.keys()):
+        v = flat_cfg[k]
+        print(f"{k.ljust(max_key_len)} : {v}")
+    print("=" * (42 + len(title)))
+
 def adjust_learning_rate(optimizer, epoch, args):
     # lr = args.learning_rate * (0.2 ** (epoch // 2))
     if args.lradj == 'type1':

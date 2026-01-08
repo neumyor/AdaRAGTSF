@@ -1,4 +1,6 @@
-"""Compute neighbor-averaged future error per test sample and correlate with sample difficulty."""
+"""Compute neighbor-averaged future error per test sample and correlate with sample difficulty.
+python ./tools/analyze_neighbor_future_error.py --topk 5 --dataset weather --model-type tail_focus --neighbor-topk 5 --difficulty-path /home/wangjing/RAFLib/logs/difficulty/Weather_test_error_channel_difficulty.npz --plot-dir /home/wangjing/RAFLib/logs/PosEmbRA_ablation/retrieval_analysis --result-dir /home/wangjing/RAFLib/logs/PosEmbRA_ablation/long_term_forecast_13-34-58_PosEmbRA_custom_weather_192_96_exp3_normB_ftM_sl192_ll48_pl96_dm16_nh2_el2_dl1_df32_expand2_dc4_fc1_ebtimeF_0/results --viz-top 5
+"""
 from __future__ import annotations
 import argparse
 import os
@@ -16,73 +18,153 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 print(PROJECT_ROOT)
 
-from data_provider.data_factory import data_provider
 from retrieval.retrieval_builder_v2 import RetrievalBuilder
-
-
-# Default inference artifacts come from a representative PhaseFormer run; override via CLI.
-DEFAULT_RESULT_DIR = os.path.join(
-    PROJECT_ROOT,
-    "logs",
-    "PhaseFormer",
-    "long_term_forecast_20-02-46_PhaseFormer_custom_NewPhaseFormer_Weather_192-96_ftM_sl192_ll48_pl96_dm16_nh2_el2_dl1_df32_expand2_dc4_fc1_ebtimeF_0",
-    "results",
+from tools.data_io_utils import load_prediction_bundle
+from tools.difficulty_utils import (
+    align_records_with_channel_difficulty,
+    build_channel_difficulty_lookup,
+)
+from tools.error_metrics_utils import compute_sample_errors, compute_sample_channel_errors
+from tools.retrieval_loader_utils import (
+    build_dataloader_from_args,
+    build_retrieval_builder,
+    ensure_built,
 )
 
+
 DEFAULT_NOTEBOOK_ARGS: Dict[str, Any] = {
-    "signature": "weather_nb_demo",
     "cache_dir": os.path.join(PROJECT_ROOT, "cache", "retrieval"),
     "topk": 5,
     "kb_stride": 4,
     "batch_size": 16,
     "num_workers": 4,
+    "dataset": "weather",
     "sample_idx": 0,
     "channel_idx": 0,
-    "model_type": "full_sequence",
     "tail_steps": 32,
     "subset_steps": "",
     "plot_dir": os.path.join(PROJECT_ROOT, "analysis_plots_weather", "retrieval_demo"),
 }
 
 
-def build_weather_args(batch_size: int, num_workers: int) -> edict:
+def build_weather_args(batch_size: int, num_workers: int) -> Dict[str, Any]:
     """Reuse weather data args to match RetrievalBuilder expectations."""
 
-    return edict(
-        {
-            "data": "custom",
-            "root_path": os.path.join(PROJECT_ROOT, "data", "weather"),
-            "data_path": "weather.csv",
-            "features": "M",
-            "target": "OT",
-            "freq": "h",
-            "batch_size": batch_size,
-            "augmentation_ratio": 0.0,
-            "num_workers": num_workers,
-            "log_root": os.path.join(PROJECT_ROOT, "logs", "PhaseFormerRun"),
-            "inverse": False,
-            "enc_in": 21,
-            "dec_in": 21,
-            "c_out": 21,
-            "seq_len": 192,
-            "label_len": 48,
-            "pred_len": 96,
-        }
-    )
+    return {
+        "data": "custom",
+        "root_path": os.path.join(PROJECT_ROOT, "data", "weather"),
+        "data_path": "weather.csv",
+        "features": "M",
+        "target": "OT",
+        "freq": "h",
+        "batch_size": batch_size,
+        "augmentation_ratio": 0.0,
+        "num_workers": num_workers,
+        "log_root": os.path.join(PROJECT_ROOT, "logs", "PhaseFormerRun"),
+        "inverse": False,
+        "enc_in": 21,
+        "dec_in": 21,
+        "c_out": 21,
+        "seq_len": 192,
+        "label_len": 48,
+        "pred_len": 96,
+    }
+
+
+def build_electricity_top30_args(batch_size: int, num_workers: int) -> Dict[str, Any]:
+    """Configure Electricity dataset loader constrained to the first 30 channels."""
+
+    return {
+        "data": "custom",
+        "root_path": os.path.join(PROJECT_ROOT, "data", "electricity"),
+        "data_path": "electricity.csv",
+        "features": "M",
+        "target": "OT",
+        "freq": "h",
+        "batch_size": batch_size,
+        "augmentation_ratio": 0.0,
+        "num_workers": num_workers,
+        "log_root": os.path.join(PROJECT_ROOT, "logs", "PhaseFormerRun"),
+        "inverse": False,
+        "enc_in": 30,
+        "dec_in": 30,
+        "c_out": 30,
+        "seq_len": 192,
+        "label_len": 48,
+        "pred_len": 96,
+        "channel_limit": 30,
+    }
+
+
+def build_traffic_top30_args(batch_size: int, num_workers: int) -> Dict[str, Any]:
+    """Configure Traffic dataset loader constrained to the first 30 channels."""
+
+    return {
+        "data": "custom",
+        "root_path": os.path.join(PROJECT_ROOT, "data", "traffic"),
+        "data_path": "traffic.csv",
+        "features": "M",
+        "target": "OT",
+        "freq": "h",
+        "batch_size": batch_size,
+        "augmentation_ratio": 0.0,
+        "num_workers": num_workers,
+        "log_root": os.path.join(PROJECT_ROOT, "logs", "PhaseFormerRun"),
+        "inverse": False,
+        "enc_in": 30,
+        "dec_in": 30,
+        "c_out": 30,
+        "seq_len": 192,
+        "label_len": 48,
+        "pred_len": 96,
+        "channel_limit": 30,
+    }
+
+
+def build_ettm1_args(batch_size: int, num_workers: int) -> Dict[str, Any]:
+    """Configure ETTm1 dataset loader using standard 7-channel multivariate setup."""
+
+    return {
+        "data": "ETTm1",
+        "root_path": os.path.join(PROJECT_ROOT, "data", "ETT"),
+        "data_path": "ETTm1.csv",
+        "features": "M",
+        "target": "OT",
+        "freq": "t",
+        "batch_size": batch_size,
+        "augmentation_ratio": 0.0,
+        "num_workers": num_workers,
+        "log_root": os.path.join(PROJECT_ROOT, "logs", "PhaseFormerRun"),
+        "inverse": False,
+        "enc_in": 7,
+        "dec_in": 7,
+        "c_out": 7,
+        "seq_len": 192,
+        "label_len": 48,
+        "pred_len": 96,
+    }
+
+
+DATASET_BUILDERS: Dict[str, Any] = {
+    "weather": build_weather_args,
+    "electricity_top30": build_electricity_top30_args,
+    "traffic_top30": build_traffic_top30_args,
+    "ettm1": build_ettm1_args,
+}
 
 
 def build_builder_config(signature: str,
                          cache_dir: str,
                          topk: int,
                          kb_stride: int,
-                         data_args: edict,
+                         data_args: Dict[str, Any],
                          embedding_model_cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Translate run parameters into RetrievalBuilder kwargs."""
 
     return {
-        "seq_len": int(data_args.seq_len),
-        "pred_len": int(data_args.pred_len),
-        "channels": int(data_args.enc_in),
+        "seq_len": int(data_args["seq_len"]),
+        "pred_len": int(data_args["pred_len"]),
+        "channels": int(data_args["enc_in"]),
         "signature": signature,
         "cache_dir": cache_dir,
         "topk": int(topk),
@@ -93,12 +175,12 @@ def build_builder_config(signature: str,
     }
 
 
-def load_datasets(data_args: edict):
+def load_datasets(data_args: Dict[str, Any]):
     """Instantiate the weather datasets via the shared data provider."""
 
-    train_set, _ = data_provider(data_args, "train")
-    val_set, _ = data_provider(data_args, "val")
-    test_set, _ = data_provider(data_args, "test")
+    train_set, _ = build_dataloader_from_args(data_args, "train")
+    val_set, _ = build_dataloader_from_args(data_args, "val")
+    test_set, _ = build_dataloader_from_args(data_args, "test")
     return train_set, val_set, test_set
 
 
@@ -144,9 +226,14 @@ def get_retrieval_builder(config: Optional[Dict[str, Any]] = None):
     """Spin up RetrievalBuilder and weather datasets using shared helpers."""
 
     args = load_args_from_edict(config)
-    data_args = build_weather_args(batch_size=args.batch_size, num_workers=args.num_workers)
+    dataset_key = getattr(args, "dataset", "weather")
+    builder_fn = DATASET_BUILDERS.get(dataset_key)
+    if builder_fn is None:
+        raise ValueError(f"Unsupported dataset '{dataset_key}'. Valid options: {sorted(DATASET_BUILDERS)}")
 
-    print("Loading weather datasets...")
+    data_args = builder_fn(batch_size=args.batch_size, num_workers=args.num_workers)
+
+    print(f"Loading {dataset_key} datasets...")
     train_set, val_set, test_set = load_datasets(data_args)
 
     model_config: Dict[str, Any] = {"type": args.model_type}
@@ -157,8 +244,9 @@ def get_retrieval_builder(config: Optional[Dict[str, Any]] = None):
             raise ValueError("step_subset model_type requires subset_steps input")
         model_config["indices"] = args.subset_steps
 
+    signature = f"{dataset_key}_{args.model_type}"
     builder_config = build_builder_config(
-        signature=args.signature,
+        signature=signature,
         cache_dir=args.cache_dir,
         topk=args.topk,
         kb_stride=args.kb_stride,
@@ -167,8 +255,8 @@ def get_retrieval_builder(config: Optional[Dict[str, Any]] = None):
     )
 
     print("Building retrieval caches (reuse if available)...")
-    builder = RetrievalBuilder(builder_config, model=None)
-    builder.build_if_needed(train_set, val_set, test_set)
+    builder = build_retrieval_builder(builder_config, model=None, version="v2")
+    ensure_built(builder, (train_set, val_set, test_set))
 
     return builder, train_set, val_set, test_set
 
@@ -177,14 +265,6 @@ def _tensor_to_numpy(arr: Any) -> np.ndarray:
     if isinstance(arr, torch.Tensor):
         return arr.detach().cpu().numpy().astype(np.float32)
     return np.asarray(arr, dtype=np.float32)
-
-
-def _error_value(pred: np.ndarray, target: np.ndarray, metric: str) -> float:
-    if metric == "mse":
-        return float(np.mean((pred - target) ** 2))
-    if metric == "mae":
-        return float(np.mean(np.abs(pred - target)))
-    raise ValueError(f"Unsupported error metric: {metric}")
 
 
 def _reshape_prediction_future(pred_seq: np.ndarray, target_shape: Tuple[int, ...]) -> np.ndarray:
@@ -251,25 +331,15 @@ def _denormalize_future_shape(normalized_future: np.ndarray,
     return restored.astype(np.float32)
 
 
-def load_model_predictions(result_dir: str, expected_len: int) -> np.ndarray:
-    """Load model test predictions and ensure they align with dataset length."""
+def load_model_predictions(result_dir: str, expected_len: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Load model test predictions/targets/indices and ensure they align with dataset length."""
 
-    pred_path = Path(result_dir) / "test_pred.npy"
-    if not pred_path.exists():
-        raise FileNotFoundError(f"Missing test_pred.npy under {result_dir}")
-    preds = np.load(pred_path)
+    preds, trues, indices = load_prediction_bundle(result_dir, "test")
     if preds.shape[0] != expected_len:
         raise ValueError(
             f"Prediction batch size {preds.shape[0]} does not match dataset len {expected_len}."
             " Ensure the provided result_dir corresponds to the same splitter.")
-    return preds.astype(np.float32)
-
-
-def _load_result_array(result_dir: str, filename: str) -> np.ndarray:
-    path = Path(result_dir) / filename
-    if not path.exists():
-        raise FileNotFoundError(f"Missing {filename} under {result_dir}")
-    return np.load(path)
+    return preds.astype(np.float32), trues.astype(np.float32), indices.astype(np.int64)
 
 
 def compute_neighbor_future_errors(builder: RetrievalBuilder,
@@ -277,7 +347,8 @@ def compute_neighbor_future_errors(builder: RetrievalBuilder,
                                    channel_indices: List[int],
                                    neighbor_k: int,
                                    metric: str,
-                                   model_predictions: Optional[np.ndarray] = None) -> List[Dict[str, Any]]:
+                                   model_predictions: Optional[np.ndarray] = None,
+                                   model_channel_errors: Optional[np.ndarray] = None) -> List[Dict[str, Any]]:
     """Collect per-channel errors after averaging normalized neighbor futures and re-scaling to the sample."""
 
     if not getattr(builder, "_prepared", False):  # pylint: disable=protected-access
@@ -307,18 +378,11 @@ def compute_neighbor_future_errors(builder: RetrievalBuilder,
                 stacked = np.stack(normalized_futures, axis=0)
                 mean_normalized = stacked.mean(axis=0)
                 mean_future = _denormalize_future_shape(mean_normalized, sample_mean, sample_scale, sample_last)
-                err = _error_value(mean_future, sample_future, metric)
+                err = float(compute_sample_errors(mean_future, sample_future, metric=metric))
             else:
                 err = float("nan")
             model_err = float("nan")
-            if model_predictions is not None:
-                pred_tensor = model_predictions[sample_idx]
-                full_future = _reshape_prediction_future(pred_tensor, sample_future_full.shape)
-                if full_future.ndim == 2:
-                    model_future = full_future[:, channel_idx]
-                else:
-                    model_future = full_future
-                model_err = _error_value(model_future, sample_future, metric)
+            model_err = float(model_channel_errors[sample_idx, channel_idx])
             delta = err - model_err if np.isfinite(err) and np.isfinite(model_err) else float("nan")
             records.append(
                 {
@@ -336,27 +400,6 @@ def compute_neighbor_future_errors(builder: RetrievalBuilder,
     return records
 
 
-def load_difficulty_lookup(path: str) -> Dict[int, float]:
-    file_path = Path(path)
-    if not file_path.exists():
-        raise FileNotFoundError(f"Difficulty file not found: {file_path}")
-    pairs = np.load(file_path)
-    lookup = {int(idx): float(score) for idx, score in pairs}
-    if not lookup:
-        raise RuntimeError(f"Difficulty file {file_path} is empty")
-    return lookup
-
-
-def align_with_difficulty(records: Iterable[Dict[str, Any]],
-                          difficulty: Dict[int, float]) -> List[Dict[str, Any]]:
-    aligned = []
-    for row in records:
-        score = difficulty.get(row["sample_idx"])
-        if score is None or not np.isfinite(row["error"]):
-            continue
-        aligned.append({**row, "difficulty": score})
-    return aligned
-
 
 def summarize_records(records: List[Dict[str, Any]]) -> None:
     total = len(records)
@@ -367,7 +410,7 @@ def summarize_records(records: List[Dict[str, Any]]) -> None:
         return
     finite = len(finite_neighbor)
     print(
-        f"Computed errors for {total} samples | finite={finite} ({finite / max(total, 1):.1%}) | "
+        f"Computed errors for {total} sample-channel pairs | finite={finite} ({finite / max(total, 1):.1%}) | "
         f"neighbor mean={np.mean(finite_neighbor):.6f} | neighbor median={np.median(finite_neighbor):.6f}",
     )
     if finite_model:
@@ -388,7 +431,8 @@ def plot_metric_vs_difficulty(metric_values: np.ndarray,
                               output_dir: str,
                               filename: str,
                               title: str,
-                              annotation: Optional[str] = None) -> Optional[Path]:
+                              annotation: Optional[str] = None,
+                              legend_label: Optional[str] = None) -> Optional[Path]:
     mask = np.isfinite(metric_values) & np.isfinite(difficulties)
     if np.count_nonzero(mask) < 3:
         print(f"Skipping plot '{filename}' due to insufficient finite samples.")
@@ -396,28 +440,23 @@ def plot_metric_vs_difficulty(metric_values: np.ndarray,
     filtered_metrics = metric_values[mask]
     filtered_difficulty = difficulties[mask]
     corr = float(np.corrcoef(filtered_difficulty, filtered_metrics)[0, 1]) if filtered_metrics.size > 1 else float("nan")
-
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    title_with_corr = f"{title} vs difficulty | r={corr:.3f}"
+    if annotation:
+        title_with_corr = f"{title_with_corr} ({annotation})"
+    out_path = Path(output_dir) / filename
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     fig, ax = plt.subplots(figsize=(6, 4))
-    ax.scatter(filtered_difficulty, filtered_metrics, s=12, alpha=0.65, color="#4C72B0")
+    ax.scatter(filtered_difficulty, filtered_metrics, s=12, alpha=0.65, edgecolors="none")
+    if legend_label:
+        ax.scatter([], [], alpha=0.0, label=legend_label)
+    ax.axhline(0.0, color="#444444", linestyle="--", linewidth=1.0)
+    ax.set_title(title_with_corr)
     ax.set_xlabel("Difficulty score")
     ax.set_ylabel(title)
-    ax.set_title(f"{title} vs difficulty | r={corr:.3f}")
-    if annotation:
-        ax.text(
-            0.02,
-            0.98,
-            annotation,
-            transform=ax.transAxes,
-            ha='left',
-            va='top',
-            fontsize=9,
-            bbox={'boxstyle': 'round,pad=0.2', 'fc': 'white', 'ec': 'none', 'alpha': 0.8},
-        )
-    ax.grid(True, linestyle="--", alpha=0.3)
+    ax.grid(True, linestyle="--", alpha=0.25)
+    if legend_label:
+        ax.legend(loc="best", fontsize=8)
     fig.tight_layout()
-    out_path = out_dir / filename
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
     print(f"Saved {title} scatter to {out_path} (r={corr:.4f})")
@@ -429,7 +468,10 @@ def visualize_neighbor_improvement_examples(builder: RetrievalBuilder,
                                             neighbor_k: int,
                                             output_dir: str,
                                             model_predictions: Optional[np.ndarray],
-                                            max_examples: int) -> None:
+                                            max_examples: int,
+                                            scatter_difficulties: Optional[np.ndarray] = None,
+                                            scatter_delta_errors: Optional[np.ndarray] = None,
+                                            difficulty_lookup: Optional[Dict[Tuple[int, int], Tuple[float, float]]] = None) -> None:
     if max_examples <= 0:
         return
     if not records:
@@ -484,7 +526,7 @@ def visualize_neighbor_improvement_examples(builder: RetrievalBuilder,
         time_hist = np.arange(sample_history.shape[0])
         time_future = np.arange(sample_future.shape[0])
 
-        fig, axes = plt.subplots(2, 1, figsize=(8, 6), sharex=False)
+        fig, axes = plt.subplots(3, 1, figsize=(8, 9), gridspec_kw={"height_ratios": [2.2, 2.2, 1.2]})
 
         axes[0].plot(time_hist, _zscore_series(sample_history), label="sample history", color="#111111", linewidth=2.0)
         for idx, hist in enumerate(neighbor_histories):
@@ -511,32 +553,69 @@ def visualize_neighbor_improvement_examples(builder: RetrievalBuilder,
                 label="neighbor future" if idx == 0 else None,
             )
         axes[1].plot(time_future, mean_shape, color="#D81B60", linewidth=2.0, label="neighbor mean")
-        axes[1].plot(time_future, model_future_norm, color="#1B9E77", linewidth=1.5, label="model pred")
-        axes[1].plot(time_future, sample_future_norm, color="#000000", linewidth=1.5, linestyle="--", label="ground truth")
+        axes[1].plot(time_future, model_future, color="#1B9E77", linewidth=1.5, label="model pred")
+        axes[1].plot(time_future, sample_future, color="#000000", linewidth=1.5, linestyle="--", label="ground truth")
         axes[1].set_title("Future (shape-normalized)")
         axes[1].set_xlabel("Future step")
         axes[1].set_ylabel("normalized value")
         axes[1].grid(True, linestyle="--", alpha=0.3)
         axes[1].legend(loc="upper left", fontsize=8)
 
+        scatter_ax = axes[2]
+        highlight = None
+        if difficulty_lookup is not None:
+            highlight = difficulty_lookup.get((sample_idx, channel_idx))
+        if (
+            highlight is not None
+            and scatter_difficulties is not None
+            and scatter_delta_errors is not None
+            and np.isfinite(highlight[0])
+            and np.isfinite(highlight[1])
+        ):
+            scatter_ax.scatter(
+                scatter_difficulties,
+                scatter_delta_errors,
+                s=10,
+                color="#B0BEC5",
+                alpha=0.35,
+                edgecolors="none",
+                label="all samples",
+            )
+            scatter_ax.scatter(
+                [highlight[0]],
+                [highlight[1]],
+                color="#D81B60",
+                marker="*",
+                s=120,
+                label="current sample",
+            )
+            scatter_ax.axhline(0.0, color="#777777", linestyle="--", linewidth=1.0)
+            scatter_ax.set_title("Neighbor - model error vs difficulty (context)")
+            scatter_ax.set_xlabel("Difficulty score")
+            scatter_ax.set_ylabel("Delta error")
+            scatter_ax.grid(True, linestyle="--", alpha=0.25)
+            scatter_ax.legend(loc="upper right", fontsize=8)
+        else:
+            scatter_ax.text(0.5, 0.5, "No difficulty record available", ha="center", va="center")
+            scatter_ax.set_axis_off()
+
         fig.suptitle(
             f"sample {sample_idx} | channel {channel_idx} | neighbor_err={record['error']:.4f} | model_err={record['model_error']:.4f}",
             fontsize=11,
         )
         fig.tight_layout(rect=[0, 0, 1, 0.96])
-        out_path = out_dir / f"sample{sample_idx}_ch{channel_idx}_rank{rank}.png"
+        out_path = out_dir / f"rank{rank}_sample{sample_idx}_ch{channel_idx}.png"
         fig.savefig(out_path, dpi=220)
         plt.close(fig)
         print(f"Saved qualitative comparison to {out_path}")
 
 def check_dataset_alignment(test_dataset: Any,
-                            result_dir: str,
+                            indices: np.ndarray,
+                            trues: np.ndarray,
                             sample_count: int = 8,
                             atol: float = 1e-5) -> None:
     """Randomly sample dataset entries to verify test_true rows match provider outputs."""
 
-    indices = _load_result_array(result_dir, "test_indices.npy").astype(np.int64)
-    trues = _load_result_array(result_dir, "test_true.npy").astype(np.float32)
     if indices.shape[0] != trues.shape[0]:
         raise ValueError(
             f"test_indices length {indices.shape[0]} does not match test_true rows {trues.shape[0]}"
@@ -580,13 +659,14 @@ def parse_cli_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Analyze neighbor future averages vs. difficulty for weather test set",
     )
-    parser.add_argument("--signature", default="weather_identity_demo", help="Cache signature identifier")
     parser.add_argument("--cache-dir", default=os.path.join(PROJECT_ROOT, "cache", "retrieval"),
                         help="Directory to store/reuse retrieval caches")
     parser.add_argument("--topk", type=int, default=5, help="Top-k neighbors to store in retrieval caches")
     parser.add_argument("--kb-stride", type=int, default=4, help="Stride for knowledge base subsampling")
     parser.add_argument("--batch-size", type=int, default=16, help="Batch size for weather dataloader")
     parser.add_argument("--num-workers", type=int, default=4, help="Number of dataloader workers")
+    parser.add_argument("--dataset", choices=list(DATASET_BUILDERS.keys()), default="weather",
+                        help="Dataset configuration to analyze")
     parser.add_argument("--model-type", choices=["full_sequence", "tail_focus", "step_subset"],
                         default="full_sequence", help="Embedding strategy")
     parser.add_argument("--tail-steps", type=int, default=32,
@@ -601,19 +681,16 @@ def parse_cli_args() -> argparse.Namespace:
                         help="Error metric between averaged neighbor future and ground truth future")
     parser.add_argument("--difficulty-path",
                         default=os.path.join(PROJECT_ROOT, "logs", "difficulty",
-                                              "Weather_test_phaseformer_difficulty.npy"),
-                        help="Numpy file containing per-sample difficulty pairs")
+                                              "Weather_test_phaseformer_channel_difficulty.npz"),
+                        help="NPZ file containing per-channel difficulty (indices + channel matrix)")
     parser.add_argument("--plot-dir", default=os.path.join(PROJECT_ROOT, "logs", "retrieval_analysis"),
                         help="Directory to save scatter plot output")
-    parser.add_argument("--result-dir", default=DEFAULT_RESULT_DIR,
+    parser.add_argument("--result-dir", default=None,
                         help="Directory containing test_pred.npy/test_indices.npy for the model to compare against neighbor averages")
     parser.add_argument("--alignment-samples", type=int, default=128,
                         help="Number of random samples to check when --verify-alignment is enabled")
     parser.add_argument("--viz-top", type=int, default=5,
                         help="Visualize this many neighbor-better channel samples (0 disables qualitative plots)")
-    parser.add_argument("--viz-output-dir",
-                        default=os.path.join(PROJECT_ROOT, "analysis_plots_weather", "neighbor_examples"),
-                        help="Directory to store qualitative history/future plots")
     return parser.parse_args()
 
 
@@ -621,13 +698,13 @@ def main() -> None:
     args = parse_cli_args()
 
     builder_cfg = edict({
-        "signature": args.signature,
         "cache_dir": args.cache_dir,
         "topk": args.topk,
+        "model_type": args.model_type,
         "kb_stride": args.kb_stride,
         "batch_size": args.batch_size,
         "num_workers": args.num_workers,
-        "model_type": args.model_type,
+        "dataset": args.dataset,
         "tail_steps": args.tail_steps,
         "subset_steps": args.subset_steps,
     })
@@ -639,9 +716,23 @@ def main() -> None:
         target_channels = list(range(int(builder.channels)))
 
     model_preds = None
+    test_trues = None
+    test_indices = None
+    model_channel_errors = None
     if args.result_dir:
-        model_preds = load_model_predictions(args.result_dir, expected_len=len(test_set))
-        check_dataset_alignment(test_set, args.result_dir, sample_count=args.alignment_samples)
+        model_preds, test_trues, test_indices = load_model_predictions(
+            args.result_dir,
+            expected_len=len(test_set),
+        )
+        model_channel_errors = compute_sample_channel_errors(
+            model_preds, test_trues, metric=args.error_metric
+        )
+        check_dataset_alignment(
+            test_dataset=test_set,
+            indices=test_indices,
+            trues=test_trues,
+            sample_count=args.alignment_samples,
+        )
 
     print("Computing neighbor-averaged future errors ...")
     raw_records = compute_neighbor_future_errors(
@@ -651,11 +742,12 @@ def main() -> None:
         neighbor_k=args.neighbor_topk,
         metric=args.error_metric,
         model_predictions=model_preds,
+        model_channel_errors=model_channel_errors,
     )
     summarize_records(raw_records)
 
-    difficulty_lookup = load_difficulty_lookup(args.difficulty_path)
-    aligned_rows = align_with_difficulty(raw_records, difficulty_lookup)
+    difficulty_lookup = build_channel_difficulty_lookup(args.difficulty_path)
+    aligned_rows = align_records_with_channel_difficulty(raw_records, difficulty_lookup)
     if not aligned_rows:
         raise RuntimeError("No overlapping samples between error records and difficulty scores.")
 
@@ -664,39 +756,56 @@ def main() -> None:
     model_errors = np.array([row.get("model_error", np.nan) for row in aligned_rows], dtype=np.float32)
     delta_errors = np.array([row.get("delta_error", np.nan) for row in aligned_rows], dtype=np.float32)
     corr = float(np.corrcoef(difficulties[np.isfinite(errors)], errors[np.isfinite(errors)])[0, 1]) if np.count_nonzero(np.isfinite(errors)) > 1 else float("nan")
-    print(f"Aligned samples: {errors.size} | Neighbor~difficulty r={corr:.4f}")
+    print(f"Aligned sample-channel pairs: {errors.size} | Neighbor~difficulty r={corr:.4f}")
+
+    difficulty_delta_lookup: Dict[Tuple[int, int], Tuple[float, float]] = {
+        (int(row["sample_idx"]), int(row["channel_idx"])): (float(row["difficulty"]), float(row.get("delta_error", float("nan"))))
+        for row in aligned_rows
+        if np.isfinite(row.get("difficulty", float("nan"))) and np.isfinite(row.get("delta_error", float("nan")))
+    }
+
+    finite_delta = delta_errors[np.isfinite(delta_errors)]
+    neighbor_ratio_label = None
+    if finite_delta.size > 0:
+        neighbor_better = np.count_nonzero(finite_delta < 0.0)
+        ratio = neighbor_better / finite_delta.size
+        neighbor_ratio_label = f"Neighbor Mean better than Model Prediction: {ratio * 100:.1f}%"
 
     plot_metric_vs_difficulty(
         errors,
         difficulties,
         args.plot_dir,
         "neighbor_future_error_vs_difficulty.png",
-        "Neighbor future error",
+        "Neighbor future error (per-channel)",
     )
     plot_metric_vs_difficulty(
         delta_errors,
         difficulties,
         args.plot_dir,
         "neighbor_minus_model_error_vs_difficulty.png",
-        "Neighbor - model error",
+        "Neighbor - model error (per-channel)",
+        legend_label=neighbor_ratio_label,
     )
-    high_mask = difficulties > 0.5
+    high_mask = difficulties > 0.7
     if np.count_nonzero(high_mask) >= 3:
         subset_delta = delta_errors[high_mask]
         subset_diff = difficulties[high_mask]
         finite_subset = subset_delta[np.isfinite(subset_delta)]
         annotation = None
+        subset_ratio_label = None
         if finite_subset.size > 0:
             neighbor_better = np.count_nonzero(finite_subset < 0.0)
             ratio = neighbor_better / finite_subset.size
             annotation = f"Neighbors better: {neighbor_better}/{finite_subset.size} ({ratio:.1%})"
+            subset_ratio_label = f"Neighbors Mean Better Than Model Prediction: {ratio * 100:.1f}%"
         plot_metric_vs_difficulty(
             subset_delta,
             subset_diff,
             args.plot_dir,
             "neighbor_minus_model_error_high_difficulty.png",
-            "Neighbor - model error (difficulty>0.5)",
+            "Neighbor - model error (difficulty>0.5, per-channel)",
             annotation=annotation,
+            legend_label=subset_ratio_label,
         )
     else:
         print("Fewer than 3 samples exceed difficulty > 0.5; skipping high-difficulty plot.")
@@ -711,9 +820,12 @@ def main() -> None:
             builder=builder,
             records=better_records,
             neighbor_k=args.neighbor_topk,
-            output_dir=args.viz_output_dir,
+            output_dir=args.plot_dir,
             model_predictions=model_preds,
             max_examples=args.viz_top,
+            scatter_difficulties=difficulties,
+            scatter_delta_errors=delta_errors,
+            difficulty_lookup=difficulty_delta_lookup,
         )
 
 
