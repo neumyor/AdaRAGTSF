@@ -7,6 +7,9 @@ from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 import numpy as np
 import torch
 from statsmodels.tsa.stattools import acf as sm_acf
+from statsmodels.tsa.stattools import pacf as sm_pacf
+from tqdm import tqdm
+
 
 from data_provider.data_factory import data_provider
 
@@ -203,6 +206,111 @@ class PACFEmbedding(_BaseEmbedding):
         return out
 
 
+class WeightedEmbedding(_BaseEmbedding):
+    """Assign per-timestep weights derived from statistics computed on each channel."""
+
+    _SUPPORTED_METRICS = {"ACF", "PACF", "MI"}
+
+    def __init__(self, seq_len: int, data_config: Dict[str, Any], metric: str = "ACF") -> None:
+        if not isinstance(data_config, dict) or not data_config:
+            raise ValueError("WeightedEmbedding requires a non-empty data_config dictionary")
+        super().__init__(hidden_dim=seq_len)
+        self.seq_len = int(seq_len)
+        self.metric = str(metric).upper()
+        if self.metric not in self._SUPPORTED_METRICS:
+            raise ValueError(f"Unsupported metric '{metric}'. Choose from {sorted(self._SUPPORTED_METRICS)}")
+
+        args_ns = PACFEmbedding._build_data_args({**data_config, 'seq_len_override': seq_len})
+        dataset, _ = data_provider(args_ns, flag=data_config.get('split', 'train'))
+        series_matrix = np.asarray(dataset.data_x, dtype=np.float64)
+        if series_matrix.ndim != 2:
+            raise ValueError("Expected dataset.data_x to be 2D (time, channel)")
+        self.num_channels = series_matrix.shape[1]
+        weights = np.zeros((self.num_channels, self.seq_len), dtype=np.float32)
+        for channel_idx in tqdm(range(self.num_channels), desc=f"Computing channel weights by {self.metric}"):
+            channel_series = series_matrix[:, channel_idx]
+            weights[channel_idx] = self._build_weight_vector(channel_series)
+        self.register_buffer('weights', torch.from_numpy(weights))
+
+    def _build_weight_vector(self, series: np.ndarray) -> np.ndarray:
+        metric_values = self._compute_metric(series)
+        trimmed = np.abs(metric_values[: self.seq_len])
+        if np.allclose(trimmed.sum(), 0.0):
+            trimmed = np.ones_like(trimmed)
+        weights = trimmed[::-1]
+        max_val = weights.max()
+        if max_val <= 0.0:
+            return np.ones_like(weights, dtype=np.float32)
+        normalized = weights / max_val
+        return normalized.astype(np.float32)
+
+    def _compute_metric(self, series: np.ndarray) -> np.ndarray:
+        max_lag = max(1, min(self.seq_len - 1, len(series) - 1))
+        if self.metric == "ACF":
+            return self._safe_acf(series, max_lag)
+        if self.metric == "PACF":
+            return self._safe_pacf(series, max_lag)
+        if self.metric == "MI":
+            return self._mutual_information(series, max_lag)
+        raise RuntimeError(f"Unexpected metric '{self.metric}' encountered.")
+
+    def _safe_pacf(self, series: np.ndarray, nlags: int) -> np.ndarray:
+        try:
+            values = sm_pacf(series, nlags=nlags, fft=True, missing='raise')
+        except Exception:
+            values = np.zeros(nlags + 1, dtype=np.float64)
+            values[0] = 1.0
+        return np.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
+
+    def _mutual_information(self, series: np.ndarray, nlags: int) -> np.ndarray:
+        values = np.zeros(nlags + 1, dtype=np.float64)
+        values[0] = 1.0
+        for lag in range(1, nlags + 1):
+            x = series[lag:]
+            y = series[:-lag]
+            if x.size == 0 or y.size == 0:
+                break
+            values[lag] = self._estimate_mi(x, y)
+        return values
+
+    @staticmethod
+    def _safe_acf(series: np.ndarray, nlags: int) -> np.ndarray:
+        try:
+            values = sm_acf(series, nlags=nlags, fft=True, missing='raise')
+        except Exception:
+            values = np.zeros(nlags + 1, dtype=np.float64)
+            values[0] = 1.0
+        return np.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
+
+    @staticmethod
+    def _estimate_mi(x: np.ndarray, y: np.ndarray) -> float:
+        bins = min(64, max(4, int(np.sqrt(x.size))))
+        hist2d, _, _ = np.histogram2d(x, y, bins=bins)
+        if hist2d.sum() == 0:
+            return 0.0
+        pxy = hist2d / hist2d.sum()
+        px = pxy.sum(axis=1, keepdims=True)
+        py = pxy.sum(axis=0, keepdims=True)
+        denom = px * py
+        valid = (pxy > 0) & (denom > 0)
+        if not np.any(valid):
+            return 0.0
+        mi = np.sum(pxy[valid] * np.log(pxy[valid] / denom[valid]))
+        return float(max(mi, 0.0))
+
+    def encode(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim != 3:
+            raise ValueError("Expected input tensor of shape (batch, channels, seq_len)")
+        if x.shape[-1] != self.seq_len:
+            raise ValueError(f"Input seq_len {x.shape[-1]} does not match configured {self.seq_len}")
+        if x.shape[1] != self.num_channels:
+            raise ValueError(
+                f"Input channel dimension {x.shape[1]} does not match dataset channels {self.num_channels}"
+            )
+        weights = self.weights.to(x.device).unsqueeze(0)
+        return x.to(torch.float32) * weights
+
+
 def build_embedding_model(config: Dict[str, Any], seq_len: int) -> torch.nn.Module:
     """Instantiate an embedding model based on ``config`` and base sequence length."""
 
@@ -213,14 +321,6 @@ def build_embedding_model(config: Dict[str, Any], seq_len: int) -> torch.nn.Modu
     if model_type == 'tail_focus':
         keep_steps = int(config.get('keep_steps', 32))
         return TailFocusEmbedding(seq_len=seq_len, keep_steps=keep_steps)
-
-    if model_type == 'step_subset':
-        indices = config.get('indices')
-        if isinstance(indices, str):
-            indices = [int(tok) for tok in indices.split(',') if tok.strip()]
-        if not isinstance(indices, Iterable):
-            raise ValueError("step_subset requires 'indices' as an iterable of ints")
-        return StepSubsetEmbedding(seq_len=seq_len, indices=indices)
 
     if model_type == 'pacf':
         data_config = config.get('data_config')
@@ -233,5 +333,12 @@ def build_embedding_model(config: Dict[str, Any], seq_len: int) -> torch.nn.Modu
             use_weights=bool(config.get('use_weights', True)),
             max_lag=config.get('max_lag'),
         )
+
+    if model_type == 'weighted':
+        data_config = config.get('data_config')
+        if not isinstance(data_config, dict):
+            raise ValueError("weighted embedding requires a 'data_config' dictionary")
+        metric = config.get('metric', 'ACF')
+        return WeightedEmbedding(seq_len=seq_len, data_config=data_config, metric=metric)
 
     raise ValueError(f"Unsupported embedding model type: {model_type}")

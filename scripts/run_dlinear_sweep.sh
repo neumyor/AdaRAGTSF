@@ -4,30 +4,40 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")")"
 cd "$PROJECT_ROOT"
 
-DATASETS=(weather traffic electricity)
+DATASETS=(ettm1 weather traffic electricity)
 
 declare -A ROOT_PATHS=(
+  [ettm1]="./data/ETT/"
   [weather]="./data/weather/"
   [traffic]="./data/traffic/"
   [electricity]="./data/electricity/"
 )
 
 declare -A DATA_FILES=(
+  [ettm1]="ETTm1.csv"
   [weather]="weather.csv"
   [traffic]="traffic.csv"
   [electricity]="electricity.csv"
 )
-
 declare -A CHANNEL_DIM=(
+  [ettm1]=7
   [weather]=21
   [traffic]=30
   [electricity]=30
 )
 
 declare -A CHANNEL_LIMITS=(
+  [ettm1]=-1
   [weather]=-1
   [traffic]=30
   [electricity]=30
+)
+
+declare -A DATASET_MODE=(
+  [ettm1]="ETTm1"
+  [weather]="custom"
+  [traffic]="custom"
+  [electricity]="custom"
 )
 
 LOG_ROOT="./logs/DLinear_sweep"
@@ -39,7 +49,7 @@ for dataset in "${DATASETS[@]}"; do
     --task_name long_term_forecast
     --is_training 1
     --model DLinear
-    --data custom
+    --data "${DATASET_MODE[$dataset]}"
     --root_path "${ROOT_PATHS[$dataset]}"
     --data_path "${DATA_FILES[$dataset]}"
     --features M

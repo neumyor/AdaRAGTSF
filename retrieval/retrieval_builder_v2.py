@@ -120,6 +120,7 @@ class _CacheManager:
         retrieval_dict = {split: torch.load(path, map_location=map_location, weights_only=False)
                           for split, path in self.paths['retrieval'].items()}
         split_time_pairs = {split: kb_dict[split].get('time_pairs', []) for split in kb_dict}
+        print(f"[info] Loaded RetrievalBuilder v2 caches with signature '{self.signature}' from {self.cache_dir}")
         return kb_dict, retrieval_dict, split_time_pairs
 
     def save(self, kb_dict: Dict[str, Any], retrieval_dict: Dict[str, Any]) -> None:

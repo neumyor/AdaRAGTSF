@@ -127,6 +127,9 @@ Runs `evaluate_fn(threshold)` for each threshold and optionally logs JSON result
 ## Difficulty & Neighbor Analytics Helpers (`tools/error_metrics_utils.py`, `tools/difficulty_utils.py`)
 Use these together for scripts that need to compute error/difficulty correlations.
 
+## Retrieval Embedding Evaluation (`tools/eval_embedding_models.py`)
+Benchmark retrieval embeddings such as full sequence, tail focus, step subset, or PACF. The script rebuilds retrieval caches, averages neighbor futures, and reports MAE/MSE metrics per split so different embeddings can be compared horizontally.
+
 ---
 
 These modules can be imported directly from `tools`. Example:

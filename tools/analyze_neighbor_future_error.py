@@ -1,5 +1,4 @@
 """Compute neighbor-averaged future error per test sample and correlate with sample difficulty.
-python ./tools/analyze_neighbor_future_error.py --topk 5 --dataset weather --model-type tail_focus --neighbor-topk 5 --difficulty-path /home/wangjing/RAFLib/logs/difficulty/Weather_test_error_channel_difficulty.npz --plot-dir /home/wangjing/RAFLib/logs/PosEmbRA_ablation/retrieval_analysis --result-dir /home/wangjing/RAFLib/logs/PosEmbRA_ablation/long_term_forecast_13-34-58_PosEmbRA_custom_weather_192_96_exp3_normB_ftM_sl192_ll48_pl96_dm16_nh2_el2_dl1_df32_expand2_dc4_fc1_ebtimeF_0/results --viz-top 5
 """
 from __future__ import annotations
 import argparse
@@ -34,8 +33,8 @@ from tools.retrieval_loader_utils import (
 
 DEFAULT_NOTEBOOK_ARGS: Dict[str, Any] = {
     "cache_dir": os.path.join(PROJECT_ROOT, "cache", "retrieval"),
-    "topk": 5,
-    "kb_stride": 4,
+    "topk": 10,
+    "kb_stride": 16,
     "batch_size": 16,
     "num_workers": 4,
     "dataset": "weather",
@@ -65,7 +64,7 @@ def build_weather_args(batch_size: int, num_workers: int) -> Dict[str, Any]:
         "enc_in": 21,
         "dec_in": 21,
         "c_out": 21,
-        "seq_len": 192,
+        "seq_len": 512,
         "label_len": 48,
         "pred_len": 96,
     }
@@ -89,7 +88,7 @@ def build_electricity_top30_args(batch_size: int, num_workers: int) -> Dict[str,
         "enc_in": 30,
         "dec_in": 30,
         "c_out": 30,
-        "seq_len": 192,
+        "seq_len": 512,
         "label_len": 48,
         "pred_len": 96,
         "channel_limit": 30,
@@ -114,7 +113,7 @@ def build_traffic_top30_args(batch_size: int, num_workers: int) -> Dict[str, Any
         "enc_in": 30,
         "dec_in": 30,
         "c_out": 30,
-        "seq_len": 192,
+        "seq_len": 512,
         "label_len": 48,
         "pred_len": 96,
         "channel_limit": 30,
@@ -139,7 +138,7 @@ def build_ettm1_args(batch_size: int, num_workers: int) -> Dict[str, Any]:
         "enc_in": 7,
         "dec_in": 7,
         "c_out": 7,
-        "seq_len": 192,
+        "seq_len": 512,
         "label_len": 48,
         "pred_len": 96,
     }
@@ -151,6 +150,38 @@ DATASET_BUILDERS: Dict[str, Any] = {
     "traffic_top30": build_traffic_top30_args,
     "ettm1": build_ettm1_args,
 }
+
+
+def _sanitize_signature_component(value: Any) -> str:
+    text = str(value)
+    return text.replace("/", "_").replace("\\", "_").replace(".csv", "")
+
+
+def build_posembra_style_signature(data_args: Dict[str, Any], args: edict) -> str:
+    dataset_piece = data_args.get("data_path") or data_args.get("data") or getattr(args, "dataset", "dataset")
+    dataset_piece = _sanitize_signature_component(dataset_piece)
+
+    tail_length: Optional[int] = None
+    if args.model_type in {"tail_focus", "pacf"}:
+        tail_length = getattr(args, "tail_steps", None)
+
+    subset_piece: Optional[str] = None
+    if args.model_type == "step_subset" and args.subset_steps:
+        subset_piece = "subset" + "-".join(str(idx) for idx in args.subset_steps)
+
+    fields: List[Any] = [
+        dataset_piece,
+        args.model_type,
+        tail_length,
+        subset_piece,
+        f"seq{int(data_args['seq_len'])}",
+        f"pred{int(data_args['pred_len'])}",
+        f"c{int(data_args['enc_in'])}",
+        f"topk{int(args.topk)}",
+        f"stride{int(args.kb_stride)}",
+    ]
+
+    return "_".join(str(field) for field in fields if field not in (None, ""))
 
 
 def build_builder_config(signature: str,
@@ -226,7 +257,7 @@ def get_retrieval_builder(config: Optional[Dict[str, Any]] = None):
     """Spin up RetrievalBuilder and weather datasets using shared helpers."""
 
     args = load_args_from_edict(config)
-    dataset_key = getattr(args, "dataset", "weather")
+    dataset_key = args.dataset
     builder_fn = DATASET_BUILDERS.get(dataset_key)
     if builder_fn is None:
         raise ValueError(f"Unsupported dataset '{dataset_key}'. Valid options: {sorted(DATASET_BUILDERS)}")
@@ -237,14 +268,31 @@ def get_retrieval_builder(config: Optional[Dict[str, Any]] = None):
     train_set, val_set, test_set = load_datasets(data_args)
 
     model_config: Dict[str, Any] = {"type": args.model_type}
-    if args.model_type == "tail_focus":
+    if args.model_type == "tail_focus" or args.model_type == "pacf":
         model_config["keep_steps"] = args.tail_steps
     if args.model_type == "step_subset":
         if not args.subset_steps:
             raise ValueError("step_subset model_type requires subset_steps input")
         model_config["indices"] = args.subset_steps
+    if args.model_type == "pacf":
+        model_config["data_config"] = {
+            "data": data_args.get("data"),
+            "root_path": data_args.get("root_path"),
+            "data_path": data_args.get("data_path"),
+            "features": data_args.get("features"),
+            "target": data_args.get("target"),
+            "freq": data_args.get("freq"),
+            "seq_len": int(data_args.get("seq_len", 0)),
+            "label_len": int(data_args.get("label_len", 0)),
+            "pred_len": int(data_args.get("pred_len", 0)),
+            "batch_size": data_args.get("batch_size", args.batch_size),
+            "num_workers": data_args.get("num_workers", args.num_workers),
+            "augmentation_ratio": data_args.get("augmentation_ratio", 0.0),
+            "channel_limit": data_args.get("channel_limit", data_args.get("enc_in", -1)),
+            "split": "train",
+        }
 
-    signature = f"{dataset_key}_{args.model_type}"
+    signature = build_posembra_style_signature(data_args, args)
     builder_config = build_builder_config(
         signature=signature,
         cache_dir=args.cache_dir,
@@ -667,7 +715,7 @@ def parse_cli_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=4, help="Number of dataloader workers")
     parser.add_argument("--dataset", choices=list(DATASET_BUILDERS.keys()), default="weather",
                         help="Dataset configuration to analyze")
-    parser.add_argument("--model-type", choices=["full_sequence", "tail_focus", "step_subset"],
+    parser.add_argument("--model-type", choices=["full_sequence", "tail_focus", "pacf"],
                         default="full_sequence", help="Embedding strategy")
     parser.add_argument("--tail-steps", type=int, default=32,
                         help="Keep steps when model-type=tail_focus")

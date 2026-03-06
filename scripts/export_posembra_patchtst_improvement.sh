@@ -11,7 +11,7 @@ OUTPUT_ROOT="$ROOT/logs/PosEmbRA_PatchTST/improvement"
 SPLITS=("train" "val" "test")
 METRIC="${METRIC:-mse}"
 
-declare -a DATASETS=("electricity" "traffic" "weather")
+declare -a DATASETS=("ettm1" "electricity" "traffic" "weather")
 
 find_single_subdir() {
     local base_dir="$1"

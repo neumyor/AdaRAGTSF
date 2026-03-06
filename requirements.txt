@@ -13,6 +13,7 @@ numpy>=1.24.3
 
 # Data processing
 pandas
+PyYAML
 
 # Machine learning utilities
 scikit-learn

@@ -4,7 +4,7 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")")"
 cd "$PROJECT_ROOT"
 
-DATASETS=(ettm1 weather traffic electricity)
+DATASETS=(weather)
 RETRIEVAL_TYPES=(pacf full_sequence tail_focus)
 
 declare -A ROOT_PATHS=(
@@ -71,12 +71,12 @@ for dataset in "${DATASETS[@]}"; do
       --log_root "$LOG_ROOT/${dataset}"
       --des "$exp_name"
       --topk 10
-      --use_topk_mean 10
+      --use_topk_mean 3
       --norm_strategy hist_norm_concat
       --seg_embed_type learnable
       --no_reference_ratio 0
       --retrieval_type "$retrieval"
-      --retrieval_tail_length 64
+      --retrieval_tail_length 32
     )
 
     if [[ "${CHANNEL_LIMITS[$dataset]}" -gt 0 ]]; then

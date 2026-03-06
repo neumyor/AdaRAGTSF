@@ -97,13 +97,12 @@ def _export_records(
                 raise ValueError(f"Indices mismatch for split '{split}'.")
 
             for sample_idx, ea_vec, eb_vec in zip(idx_a.tolist(), err_a, err_b):
-                rel = _relative_improvement(ea_vec, eb_vec)
-                binary_rel = (rel > 0.05).astype(np.float32)
+                rel = eb_vec - ea_vec
                 record: Dict[str, object] = {
                     "split": split,
                     "sample_idx": int(sample_idx),
                     "metric": metric,
-                    "channel_relative_improvement": binary_rel.tolist(),
+                    "channel_relative_improvement": rel.tolist(),
                 }
                 json.dump(record, fout, ensure_ascii=False, indent=2 if pretty else None)
                 fout.write("\n")

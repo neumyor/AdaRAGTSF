@@ -6,27 +6,30 @@ from models import CycleNet
 from models import ConcatRetrievalRA
 from models import ConcatRA
 from models import ConcatGateRA
-from models import xLSTMMixer
+# from models import xLSTMMixer
 from models import PosEmbRA
 from models import DLinear
 from models import PatchTST
 
 
+MODEL_REGISTRY = {
+    'PhaseFormer': PhaseFormer,
+    'FITS': FITS,
+    'CycleNet': CycleNet,
+    'ConcatRetrievalRA': ConcatRetrievalRA,
+    'ConcatRA': ConcatRA,
+    'ConcatGateRA': ConcatGateRA,
+    # 'xLSTMMixer': xLSTMMixer,
+    'PosEmbRA': PosEmbRA,
+    'DLinear': DLinear,
+    'PatchTST': PatchTST,
+}
+
+
 class Exp_Basic(object):
     def __init__(self, args):
         self.args = args
-        self.model_dict = {
-            'PhaseFormer': PhaseFormer,
-            'FITS': FITS,
-            'CycleNet': CycleNet,
-            'ConcatRetrievalRA': ConcatRetrievalRA,
-            'ConcatRA': ConcatRA,
-            'ConcatGateRA': ConcatGateRA,
-            'xLSTMMixer': xLSTMMixer,
-            'PosEmbRA': PosEmbRA,
-            'DLinear': DLinear,
-            'PatchTST': PatchTST,
-        }
+        self.model_dict = MODEL_REGISTRY
 
         self.device = self._acquire_device()
         self.model = self._build_model().to(self.device)
