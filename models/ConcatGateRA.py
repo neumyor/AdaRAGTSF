@@ -156,7 +156,7 @@ class Model(_ConcatRetrievalRAModel):
                 neighbor_hist_raw[:, :, c] = raw_hist
                 neighbor_fut_raw[:, :, c] = raw_fut
 
-        output = self.model.forward(x_concat)
+        output = self._forward_backbone(x_concat)
 
         have_aux_loss = False
         if isinstance(output, tuple):

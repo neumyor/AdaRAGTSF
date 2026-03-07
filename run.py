@@ -6,6 +6,7 @@ import argparse
 from argparse import BooleanOptionalAction
 import os
 import torch
+import yaml
 from exp.exp_long_term_forecasting import Exp_Long_Term_Forecast
 from utils.print_args import print_args
 import random
@@ -99,6 +100,149 @@ def _set_global_seed(seed: int):
     torch.backends.cudnn.benchmark = False
 
 
+def _build_setting(args, run_idx: int) -> str:
+    """Build a compact experiment setting string from active core arguments."""
+    return (
+        f"{args.task_name}_{args.model_id}_{args.model}_{args.data}_{args.des}"
+        f"_ft{args.features}_sl{args.seq_len}_ll{args.label_len}_pl{args.pred_len}_{run_idx}"
+    )
+
+
+def _collect_parser_defaults(parser: argparse.ArgumentParser) -> dict:
+    """Collect parser defaults keyed by argument destination."""
+    defaults = {}
+    for action in parser._actions:
+        if not action.dest or action.dest == "help":
+            continue
+        defaults[action.dest] = action.default
+    return defaults
+
+
+def _collect_choice_constraints(parser: argparse.ArgumentParser) -> dict:
+    """Collect argument choice constraints keyed by destination."""
+    constraints = {}
+    for action in parser._actions:
+        if not action.dest or action.dest == "help":
+            continue
+        if action.choices is not None:
+            constraints[action.dest] = set(action.choices)
+    return constraints
+
+
+def _flatten_yaml_config(raw_cfg: dict) -> dict:
+    """Flatten hierarchical YAML config into run.py argument namespace fields."""
+    if not isinstance(raw_cfg, dict):
+        raise SystemExit("YAML root must be a mapping (dictionary).")
+
+    flat_cfg = {}
+
+    known_sections = [
+        "experiment",
+        "logging",
+        "checkpoint",
+        "data",
+        "window",
+        "training",
+        "device",
+        "retrieval",
+        "augmentation",
+    ]
+    for sec in known_sections:
+        sec_val = raw_cfg.get(sec)
+        if sec_val is None:
+            continue
+        if not isinstance(sec_val, dict):
+            raise SystemExit(f"Section '{sec}' must be a mapping.")
+        flat_cfg.update(sec_val)
+
+    model_cfg = raw_cfg.get("model")
+    if model_cfg is not None:
+        if isinstance(model_cfg, str):
+            flat_cfg["model"] = model_cfg
+        elif isinstance(model_cfg, dict):
+            model_name = model_cfg.get("name")
+            if model_name is not None:
+                flat_cfg["model"] = model_name
+
+            backbone_cfg = model_cfg.get("backbone")
+            if backbone_cfg is not None:
+                if not isinstance(backbone_cfg, dict):
+                    raise SystemExit("Section 'model.backbone' must be a mapping.")
+                backbone_name = (
+                    backbone_cfg.get("model_class")
+                    or backbone_cfg.get("name")
+                    or backbone_cfg.get("class")
+                )
+                if backbone_name is not None:
+                    flat_cfg["backbone_model_class"] = backbone_name
+                backbone_params = backbone_cfg.get("params", {})
+                if backbone_params is not None:
+                    if not isinstance(backbone_params, dict):
+                        raise SystemExit("Section 'model.backbone.params' must be a mapping.")
+                    flat_cfg["backbone_init_params"] = backbone_params
+
+            model_params = model_cfg.get("params", {})
+            if model_params is not None:
+                if not isinstance(model_params, dict):
+                    raise SystemExit("Section 'model.params' must be a mapping.")
+                flat_cfg.update(model_params)
+        else:
+            raise SystemExit("Section 'model' must be either a string or a mapping.")
+
+    args_cfg = raw_cfg.get("args")
+    if args_cfg is not None:
+        if not isinstance(args_cfg, dict):
+            raise SystemExit("Section 'args' must be a mapping.")
+        flat_cfg.update(args_cfg)
+
+    return flat_cfg
+
+
+def _validate_yaml_fields(flat_cfg: dict, parser: argparse.ArgumentParser):
+    """Validate YAML keys and constrained values against parser schema."""
+    defaults = _collect_parser_defaults(parser)
+    valid_keys = set(defaults.keys())
+    unknown_keys = sorted(k for k in flat_cfg.keys() if k not in valid_keys)
+    if unknown_keys:
+        raise SystemExit(
+            "Unknown config keys in YAML: "
+            + ", ".join(unknown_keys)
+            + "\nHint: use run.py argument destinations (e.g., 'seq_len', 'concat_scheme')."
+        )
+
+    choice_constraints = _collect_choice_constraints(parser)
+    for key, choices in choice_constraints.items():
+        if key in flat_cfg and flat_cfg[key] not in choices:
+            raise SystemExit(
+                f"Invalid value for '{key}': {flat_cfg[key]}. Allowed: {sorted(choices)}"
+            )
+
+
+def _load_args_from_yaml(config_path: str) -> argparse.Namespace:
+    """Load experiment args from YAML and merge with parser defaults."""
+    abs_config_path = os.path.abspath(os.path.expanduser(config_path))
+    if not os.path.isfile(abs_config_path):
+        raise SystemExit(f"Config file not found: {abs_config_path}")
+
+    with open(abs_config_path, "r", encoding="utf-8") as f:
+        raw_cfg = yaml.safe_load(f)
+
+    parser_schema = build_arg_parser(add_help=False)
+    defaults = _collect_parser_defaults(parser_schema)
+    flat_cfg = _flatten_yaml_config(raw_cfg)
+    _validate_yaml_fields(flat_cfg, parser_schema)
+
+    merged = dict(defaults)
+    merged.update(flat_cfg)
+
+    if not merged.get("data"):
+        raise SystemExit("Missing required config value: 'data' (e.g., in data.data)")
+
+    args = argparse.Namespace(**merged)
+    setattr(args, "config_path", abs_config_path)
+    return args
+
+
 # --- Model-specific option registration -------------------------------------------------------
 def _add_model_specific_arguments(parser):
     """Attach model-specific CLI args and consistent prefixed aliases."""
@@ -121,6 +265,22 @@ def _add_model_specific_arguments(parser):
         "ConcatRetrievalRA",
         "concatretrievalra",
         [
+            dict(
+                name="backbone_model_class",
+                kwargs=dict(
+                    type=str,
+                    default="PhaseFormer",
+                    choices=["PhaseFormer", "PatchTST", "SegRNN", "TSMixer"],
+                    help="Backbone model class used by ConcatRetrievalRA (e.g., PhaseFormer, PatchTST, SegRNN, TSMixer)",
+                ),
+            ),
+            dict(
+                name="backbone_init_params",
+                kwargs=dict(
+                    default=None,
+                    help="Backbone-specific init params dict (set from YAML model.backbone.params)",
+                ),
+            ),
             dict(
                 name="concat_scheme",
                 kwargs=dict(
@@ -151,6 +311,22 @@ def _add_model_specific_arguments(parser):
                     type=float,
                     default=1e-6,
                     help="Epsilon for normalization in ConcatRetrievalRA",
+                ),
+            ),
+            dict(
+                name="embedding_model",
+                kwargs=dict(
+                    default=None,
+                    help="Embedding model config dict forwarded to RetrievalBuilderV2/embedding_model_factory",
+                ),
+            ),
+            dict(
+                name="retriever_impl",
+                kwargs=dict(
+                    type=str,
+                    default="faiss_v2",
+                    choices=["faiss", "faiss_v2", "v2"],
+                    help="Retrieval backend used by ConcatRetrievalRA RetrievalBuilderV2",
                 ),
             ),
             dict(
@@ -244,22 +420,131 @@ def _add_model_specific_arguments(parser):
         ],
     )
 
-    # ConcatRA参数组
     register_group(
-        "ConcatRA",
-        "concatra",
+        "PatchTST",
+        "patchtst",
         [
             dict(
-                name="local_stat_tail_steps",
+                name="patch_len",
                 kwargs=dict(
                     type=int,
-                    default=0,
-                    help="If >0, use only the last N steps of input for local mean/std calculation in ConcatRA; 0 means use all steps.",
+                    default=16,
+                    help="Patch length used by PatchTST patch embedding",
+                ),
+            ),
+            dict(
+                name="stride",
+                kwargs=dict(
+                    type=int,
+                    default=8,
+                    help="Patch stride used by PatchTST patch embedding",
+                ),
+            ),
+            dict(
+                name="n_heads",
+                kwargs=dict(
+                    type=int,
+                    default=8,
+                    help="Attention heads used by PatchTST encoder",
+                ),
+            ),
+            dict(
+                name="d_ff",
+                kwargs=dict(
+                    type=int,
+                    default=256,
+                    help="Feed-forward hidden size used by PatchTST encoder",
+                ),
+            ),
+            dict(
+                name="factor",
+                kwargs=dict(
+                    type=int,
+                    default=1,
+                    help="Attention factor used by PatchTST FullAttention",
+                ),
+            ),
+            dict(
+                name="activation",
+                kwargs=dict(
+                    type=str,
+                    default="gelu",
+                    choices=["relu", "gelu"],
+                    help="Activation used by PatchTST encoder FFN",
                 ),
             ),
         ],
     )
 
+    register_group(
+        "SegRNN",
+        "segrnn",
+        [
+            dict(
+                name="d_model",
+                kwargs=dict(
+                    type=int,
+                    default=64,
+                    help="Hidden dimension used by SegRNN backbone",
+                ),
+            ),
+            dict(
+                name="dropout",
+                kwargs=dict(
+                    type=float,
+                    default=0.1,
+                    help="Dropout used by SegRNN backbone",
+                ),
+            ),
+            dict(
+                name="seg_len",
+                kwargs=dict(
+                    type=int,
+                    default=24,
+                    help="Segment length used by SegRNN backbone",
+                ),
+            ),
+        ],
+    )
+
+    register_group(
+        "TSMixer",
+        "tsmixer",
+        [
+            dict(
+                name="tsmixer_d_model",
+                dest="d_model",
+                skip_prefix=True,
+                kwargs=dict(
+                    type=int,
+                    default=64,
+                    help="Hidden dimension used by TSMixer backbone",
+                ),
+            ),
+            dict(
+                name="tsmixer_dropout",
+                dest="dropout",
+                skip_prefix=True,
+                kwargs=dict(
+                    type=float,
+                    default=0.1,
+                    help="Dropout used by TSMixer backbone",
+                ),
+            ),
+            dict(
+                name="tsmixer_e_layers",
+                dest="e_layers",
+                skip_prefix=True,
+                kwargs=dict(
+                    type=int,
+                    default=2,
+                    help="Number of mixer blocks (layers) used by TSMixer backbone",
+                ),
+            ),
+        ],
+    )
+
+    # ConcatRA参数组
     register_group(
         "ConcatGateRA",
         "concatgatera",
@@ -270,271 +555,6 @@ def _add_model_specific_arguments(parser):
                     type=float,
                     default=0.5,
                     help="Probability of injecting retrieved neighbors during training for ConcatGateRA",
-                ),
-            ),
-        ],
-    )
-
-    register_group(
-        "PosEmbRA",
-        "posembra",
-        [
-            dict(
-                name="norm_strategy",
-                kwargs=dict(
-                    type=str,
-                    default="hist_norm_align",
-                    choices=[
-                        "hist_norm_align",
-                        "hist_norm_concat",
-                        "hist_raw_fut_match_hist",
-                    ],
-                    help="Normalization strategy for concatenated neighbor/history in PosEmbRA",
-                ),
-            ),
-            dict(
-                name="use_topk_mean",
-                kwargs=dict(
-                    type=int,
-                    default=None,
-                    help="Number of top neighbors averaged after retrieval (defaults to --topk when omitted)",
-                ),
-            ),
-            dict(
-                name="seg_embed_type",
-                kwargs=dict(
-                    type=str,
-                    default="fixed",
-                    choices=["fixed", "learnable", "none"],
-                    help="Segment embedding type for PosEmbRA (fixed vs learnable)",
-                ),
-            ),
-            dict(
-                name="no_reference_ratio",
-                kwargs=dict(
-                    type=float,
-                    default=0.0,
-                    help="Probability of zeroing retrieved neighbor futures during training",
-                ),
-            ),
-            dict(
-                name="retrieval_type",
-                kwargs=dict(
-                    type=str,
-                    default="full_sequence",
-                    choices=["full_sequence", "tail_focus", "pacf"],
-                    help="Retrieval embedding type for PosEmbRA",
-                ),
-            ),
-            dict(
-                name="retrieval_tail_length",
-                kwargs=dict(
-                    type=int,
-                    default=32,
-                    help="Tail length for 'tail_focus' retrieval embedding in PosEmbRA",
-                ),
-            )
-        ],
-    )
-
-    register_group(
-        "PatchMLP",
-        "patchmlp",
-        [
-            dict(
-                name="patch_len",
-                kwargs=dict(
-                    type=int,
-                    nargs="+",
-                    default=[48, 24, 12, 6],
-                    help="Patch lengths list for hierarchical embedding (PatchMLP)",
-                ),
-            ),
-            dict(
-                name="decomp_kernel",
-                kwargs=dict(
-                    type=int,
-                    default=13,
-                    help="Kernel size for moving average decomposition (PatchMLP)",
-                ),
-            ),
-            dict(
-                name="use_revin",
-                kwargs=dict(
-                    action=BooleanOptionalAction,
-                    default=True,
-                    help="Use RevIN normalization (models supporting it); --no-use_revin to disable",
-                ),
-            ),
-            dict(
-                name="revin_affine",
-                kwargs=dict(
-                    action=BooleanOptionalAction,
-                    default=False,
-                    help="RevIN affine scaling (if supported)",
-                ),
-            ),
-            dict(
-                name="revin_eps",
-                kwargs=dict(
-                    type=float,
-                    default=1e-5,
-                    help="RevIN epsilon for numerical stability",
-                ),
-            ),
-        ],
-    )
-
-    register_group(
-        "CycleNet",
-        "cyclenet",
-        [
-            dict(
-                name="cycle",
-                kwargs=dict(
-                    type=int, default=168, help="Cycle length (period) for CycleNet"
-                ),
-            ),
-            dict(
-                name="model_type",
-                kwargs=dict(
-                    type=str,
-                    default="mlp",
-                    help="CycleNet internal regressor type: [linear|mlp]",
-                ),
-            ),
-        ],
-    )
-
-    register_group(
-        "BaselineNR",
-        "baselinenr",
-        [
-            dict(
-                name="norm_eps",
-                kwargs=dict(
-                    type=float, default=1e-6, help="Epsilon for normalization std clamp"
-                ),
-            ),
-            dict(
-                name="norm_per_channel",
-                kwargs=dict(
-                    type=int, default=1, help="1: per-channel zscore, 0: overall"
-                ),
-            ),
-        ],
-    )
-
-    register_group(
-        "PhaseFormerRA",
-        "phaseformerra",
-        [
-            dict(
-                name="phaseformer_ckpt",
-                kwargs=dict(
-                    type=str,
-                    default="/home/niuyiming/RAFT/checkpoints/long_term_forecast_temp_PhaseFormer_ETTh1_ftM_sl96_ll48_pl96_dm512_nh8_el2_dl1_df2048_expand2_dc4_fc1_ebtimeF_dtTrue_test_0/checkpoint.pth",
-                    help="Path to trained PhaseFormer checkpoint",
-                ),
-            ),
-            dict(
-                name="freeze_phaseformer",
-                kwargs=dict(
-                    type=int,
-                    default=1,
-                    help="Freeze PhaseFormer weights in PhaseFormerRA",
-                ),
-            ),
-        ],
-    )
-
-    register_group(
-        "SimpleRA compatibility",
-        "simplera",
-        [
-            dict(
-                name="simplelinear_ckpt",
-                kwargs=dict(
-                    type=str,
-                    default="",
-                    help="Path to a trained SimpleLinear checkpoint to initialize SimpleRA encoder/decoder",
-                ),
-            ),
-        ],
-    )
-
-    register_group(
-        "TimeRAF",
-        "timeraf",
-        [
-            dict(
-                name="grad_to_reranker",
-                kwargs=dict(
-                    type=int,
-                    default=1,
-                    help="1: main loss updates reranker via alpha; 0: block",
-                ),
-            ),
-            dict(
-                name="rho",
-                kwargs=dict(
-                    type=float,
-                    default=0.2,
-                    help="Candidate augmentation probability for TimeRAF (0.0 disables)",
-                ),
-            ),
-            dict(
-                name="tau_m",
-                kwargs=dict(
-                    type=float,
-                    default=1.0,
-                    help="Teacher softmax temperature for TimeRAF rerank KL",
-                ),
-            ),
-            dict(
-                name="tau_s",
-                kwargs=dict(
-                    type=float,
-                    default=1.0,
-                    help="Reranker softmax temperature for TimeRAF scores",
-                ),
-            ),
-            dict(
-                name="lambda_rerank",
-                kwargs=dict(
-                    type=float,
-                    default=0.5,
-                    help="Weight of rerank KL auxiliary loss in TimeRAF",
-                ),
-            ),
-            dict(
-                name="share_towers",
-                kwargs=dict(
-                    action=BooleanOptionalAction,
-                    default=True,
-                    help="Share twin-tower MLP weights in TimeRAF reranker (default: True)",
-                ),
-            ),
-            dict(
-                name="tower_dropout",
-                kwargs=dict(
-                    type=float,
-                    default=0.0,
-                    help="Dropout rate for TimeRAF reranker towers",
-                ),
-            ),
-            dict(
-                name="fusion_hidden",
-                kwargs=dict(
-                    type=int,
-                    default=1024,
-                    help="Hidden size of TimeRAF fusion MLP (set explicitly to avoid None)",
-                ),
-            ),
-            dict(
-                name="fusion_dropout",
-                kwargs=dict(
-                    type=float, default=0.0, help="Dropout rate for TimeRAF fusion MLP"
                 ),
             ),
         ],
@@ -592,8 +612,6 @@ def _add_model_specific_arguments(parser):
                     help="Base period length (hours) for PhaseFormer",
                 ),
             ),
-
-            # Additional PhaseFormer options required by models/PhaseFormer.py
             dict(
                 name="phase_attn_dropout",
                 kwargs=dict(
@@ -642,34 +660,6 @@ def _add_model_specific_arguments(parser):
                     help="Dropout applied to phase positional embeddings",
                 ),
             ),
-
-            # New scheme flags (PCCB/LCAR/CC-FFN)
-            dict(
-                name="use_pccb",
-                kwargs=dict(
-                    action=BooleanOptionalAction,
-                    default=False,
-                    help="Enable Parallel Cyclic-Conv Branch (PCCB) in routing layers",
-                ),
-            ),
-            dict(
-                name="use_lcar",
-                kwargs=dict(
-                    action=BooleanOptionalAction,
-                    default=False,
-                    help="Enable Local-Context Aware Routing (LCAR)",
-                ),
-            ),
-            dict(
-                name="use_cc_ffn",
-                kwargs=dict(
-                    action=BooleanOptionalAction,
-                    default=False,
-                    help="Enable Cyclic-Conv Feed-Forward Network (CC-FFN)",
-                ),
-            ),
-
-            # Phase encoder / predictor options
             dict(
                 name="phase_encoder_use_mlp",
                 kwargs=dict(
@@ -702,352 +692,28 @@ def _add_model_specific_arguments(parser):
                     help="Dropout inside PhasePredictor when using MLP",
                 ),
             ),
-
-            
-
-
-        ],
-    )
-
-    register_group(
-        "FutureFusionRA",
-        "futurefusionra",
-        [
             dict(
-                name="alpha",
-                kwargs=dict(
-                    type=float,
-                    default=0.5,
-                    help="Fusion weight: neighbors vs backbone prediction",
-                ),
-            ),
-            dict(
-                name="gate_tau",
-                kwargs=dict(
-                    type=float,
-                    default=1.0,
-                    help="Temperature for gate supervision softmax over K",
-                ),
-            ),
-            dict(
-                name="gate_loss_weight",
-                kwargs=dict(
-                    type=float,
-                    default=0.5,
-                    help="Weight for gate supervision auxiliary loss",
-                ),
-            ),
-            dict(
-                name="gate_hidden_dim",
-                kwargs=dict(type=int, default=128, help="Hidden size of gate MLP"),
-            )
-        ],
-    )
-
-    register_group(
-        "Titans",
-        "titans",
-        [
-            dict(
-                name="titans_depth",
-                kwargs=dict(
-                    type=int,
-                    default=3,
-                    help="Number of stacked Titans blocks in the backbone",
-                ),
-            ),
-            dict(
-                name="titans_mem_chunk",
-                kwargs=dict(
-                    type=int,
-                    default=16,
-                    help="Chunk size used when NeuralMemory stores updates (smaller -> more chunks, more memory)",
-                ),
-            ),
-            dict(
-                name="titans_mem_heads",
-                kwargs=dict(
-                    type=int,
-                    default=1,
-                    help="Number of heads inside NeuralMemory (controls per-head weight copies)",
-                ),
-            ),
-            dict(
-                name="titans_mem_max_lr",
-                kwargs=dict(
-                    type=float,
-                    default=1e-2,
-                    help="Maximum adaptive learning rate for NeuralMemory updates",
-                ),
-            ),
-            dict(
-                name="titans_mem_per_param_lr",
-                kwargs=dict(
-                    action=BooleanOptionalAction,
-                    default=False,
-                    help="Enable per-parameter LR modulation inside NeuralMemory; use --no-titans_mem_per_param_lr to disable",
-                ),
-            ),
-            dict(
-                name="titans_mem_use_momentum",
+                name="use_revin",
                 kwargs=dict(
                     action=BooleanOptionalAction,
                     default=True,
-                    help="Enable momentum accumulator in NeuralMemory; use --no-titans_mem_use_momentum to disable",
+                    help="Use RevIN normalization in PhaseFormer",
                 ),
             ),
             dict(
-                name="titans_mem_momentum_order",
-                kwargs=dict(
-                    type=int,
-                    default=1,
-                    help="Momentum order used by NeuralMemory (1 = first-order)",
-                ),
-            ),
-            dict(
-                name="titans_mem_num_kv",
-                kwargs=dict(
-                    type=int,
-                    default=1,
-                    help="How many key/value updates each token emits when writing to memory",
-                ),
-            ),
-            dict(
-                name="titans_mem_qkv_diff_views",
+                name="revin_affine",
                 kwargs=dict(
                     action=BooleanOptionalAction,
                     default=False,
-                    help="Allow NeuralMemory Q/K/V projections to receive different residual streams",
+                    help="Enable affine terms for RevIN",
                 ),
             ),
             dict(
-                name="titans_mem_weight_residual",
-                kwargs=dict(
-                    action=BooleanOptionalAction,
-                    default=False,
-                    help="Let memory weights inherit residuals from previous layers",
-                ),
-            ),
-            dict(
-                name="titans_mem_mlp_depth",
-                kwargs=dict(
-                    type=int,
-                    default=2,
-                    help="Depth of the internal NeuralMemory MLP",
-                ),
-            ),
-            dict(
-                name="titans_mem_mlp_expansion",
+                name="revin_eps",
                 kwargs=dict(
                     type=float,
-                    default=4.0,
-                    help="Expansion factor for the NeuralMemory MLP hidden dimension",
-                ),
-            ),
-        ],
-    )
-
-    register_group(
-        "Timba",
-        "timba",
-        [
-            dict(
-                name="timba_depth",
-                kwargs=dict(
-                    type=int,
-                    default=4,
-                    help="Number of stacked Timba blocks in the backbone",
-                ),
-            ),
-            dict(
-                name="timba_mem_chunk",
-                kwargs=dict(
-                    type=int,
-                    default=16,
-                    help="Chunk size used when NeuralMemory stores updates (smaller -> more chunks, more memory)",
-                ),
-            ),
-            dict(
-                name="timba_mem_heads",
-                kwargs=dict(
-                    type=int,
-                    default=1,
-                    help="Number of heads inside NeuralMemory (controls per-head weight copies)",
-                ),
-            ),
-            dict(
-                name="timba_mem_max_lr",
-                kwargs=dict(
-                    type=float,
-                    default=1e-2,
-                    help="Maximum adaptive learning rate for NeuralMemory updates",
-                ),
-            ),
-            dict(
-                name="timba_mem_per_param_lr",
-                kwargs=dict(
-                    action=BooleanOptionalAction,
-                    default=False,
-                    help="Enable per-parameter LR modulation inside NeuralMemory; use --no-timba_mem_per_param_lr to disable",
-                ),
-            ),
-            dict(
-                name="timba_mem_use_momentum",
-                kwargs=dict(
-                    action=BooleanOptionalAction,
-                    default=True,
-                    help="Enable momentum accumulator in NeuralMemory; use --no-timba_mem_use_momentum to disable",
-                ),
-            ),
-            dict(
-                name="timba_mem_momentum_order",
-                kwargs=dict(
-                    type=int,
-                    default=1,
-                    help="Momentum order used by NeuralMemory (1 = first-order)",
-                ),
-            ),
-            dict(
-                name="timba_mem_num_kv",
-                kwargs=dict(
-                    type=int,
-                    default=1,
-                    help="How many key/value updates each token emits when writing to memory",
-                ),
-            ),
-            dict(
-                name="timba_mem_qkv_diff_views",
-                kwargs=dict(
-                    action=BooleanOptionalAction,
-                    default=False,
-                    help="Allow NeuralMemory Q/K/V projections to receive different residual streams",
-                ),
-            ),
-            dict(
-                name="timba_mem_weight_residual",
-                kwargs=dict(
-                    action=BooleanOptionalAction,
-                    default=False,
-                    help="Let memory weights inherit residuals from previous layers",
-                ),
-            ),
-            dict(
-                name="timba_mem_mlp_depth",
-                kwargs=dict(
-                    type=int,
-                    default=2,
-                    help="Depth of the internal NeuralMemory MLP",
-                ),
-            ),
-            dict(
-                name="timba_mem_mlp_expansion",
-                kwargs=dict(
-                    type=float,
-                    default=4.0,
-                    help="Expansion factor for the NeuralMemory MLP hidden dimension",
-                ),
-            ),
-        ],
-    )
-
-    register_group(
-        "xLSTMMixer hyperparameters",
-        "xlstmmixer",
-        [
-            dict(
-                name="xlstm_embedding_dim",
-                kwargs=dict(
-                    type=int,
-                    default=256,
-                    help="Embedding dimension for xLSTM in xLSTMMixer",
-                ),
-            ),
-            dict(
-                name="num_mem_tokens",
-                kwargs=dict(
-                    type=int,
-                    default=0,
-                    help="Number of memory tokens for xLSTM in xLSTMMixer",
-                ),
-            ),
-            dict(
-                name="num_tokens_per_variate",
-                kwargs=dict(
-                    type=int,
-                    default=1,
-                    help="Number of tokens per variate for xLSTM in xLSTMMixer",
-                ),
-            ),
-            dict(
-                name="xlstm_dropout",
-                kwargs=dict(
-                    type=float,
-                    default=0.1,
-                    help="Dropout rate for xLSTM in xLSTMMixer",
-                ),
-            ),
-            dict(
-                name="xlstm_conv1d_kernel_size",
-                kwargs=dict(
-                    type=int,
-                    default=4,
-                    help="Conv1D kernel size for xLSTM in xLSTMMixer",
-                ),
-            ),
-            dict(
-                name="xlstm_num_heads",
-                kwargs=dict(
-                    type=int,
-                    default=8,
-                    help="Number of heads for xLSTM in xLSTMMixer",
-                ),
-            ),
-            dict(
-                name="xlstm_num_blocks",
-                kwargs=dict(
-                    type=int,
-                    default=1,
-                    help="Number of xLSTM blocks in xLSTMMixer",
-                ),
-            ),
-            dict(
-                name="xlstm_backcast",
-                kwargs=dict(
-                    action=BooleanOptionalAction,
-                    default=True,
-                    help="Use backcast in xLSTMMixer; --no-backcast to disable",
-                ),
-            ),
-            dict(
-                name="xlstm_packing",
-                kwargs=dict(
-                    type=int,
-                    default=1,
-                    help="Packing factor for xLSTMMixer",
-                ),
-            ),
-            dict(
-                name="xlstm_backbone",
-                kwargs=dict(
-                    type=str,
-                    default="nlinear",
-                    help="Backbone model for xLSTMMixer",
-                ),
-            ),
-            dict(
-                name="xlstm_decomposition_kernel",
-                kwargs=dict(
-                    type=int,
-                    default=25,
-                    help="Decomposition kernel size for xLSTMMixer",
-                ),
-            ),
-            dict(
-                name="xlstm_ablation_mode",
-                kwargs=dict(
-                    type=str,
-                    default="full",
-                    help="Ablation mode for xLSTMMixer",
+                    default=1e-5,
+                    help="RevIN epsilon for numerical stability",
                 ),
             ),
         ],
@@ -1063,12 +729,13 @@ def build_arg_parser(add_help=True):
         add_help=add_help,
     )
 
-    # --- Basic experiment config ---
+    # --- Runtime / experiment loop ---
     parser.add_argument(
         "--task_name",
         type=str,
         default="long_term_forecast",
-        help="task name, we currently support only long_term_forecast, options:[long_term_forecast]",
+        choices=["long_term_forecast"],
+        help="task name",
     )
     parser.add_argument("--is_training", type=int, default=1, help="status")
     parser.add_argument(
@@ -1077,12 +744,25 @@ def build_arg_parser(add_help=True):
         default=datetime.now().strftime("%H-%M-%S"),
         help="model id (default to current h-m-s)",
     )
-    parser.add_argument("--model", type=str, default="RAFT", help="model name")
+    parser.add_argument(
+        "--model",
+        type=str,
+        default="PhaseFormer",
+        choices=[
+            "PhaseFormer",
+            "PatchTST",
+            "SegRNN",
+            "TSMixer",
+            "ConcatRetrievalRA",
+            "ConcatGateRA",
+        ],
+        help="model name",
+    )
     parser.add_argument(
         "--use_dtw", type=bool, default=False, help="Use DTW for test set evaluation"
     )
 
-    # --- Data paths and dataset config ---
+    # --- Data provider required ---
     parser.add_argument(
         "--data", type=str, required=True, default="ETTh1", help="dataset type"
     )
@@ -1106,8 +786,15 @@ def build_arg_parser(add_help=True):
         "--freq",
         type=str,
         default="h",
-        help="freq for time features encoding, options:[s:secondly, t:minutely, h:hourly, d:daily, b:business days, w:weekly, m:monthly], you can also use more detailed freq like 15min or 3h",
+        help="freq for time features encoding",
     )
+    parser.add_argument(
+        "--embed",
+        type=str,
+        default="timeF",
+        help="time encoding mode consumed by data_provider",
+    )
+    parser.add_argument("--channel_limit", type=int, default=-1, help="limit loaded channels; -1 means all")
     parser.add_argument(
         "--log_root",
         type=str,
@@ -1121,74 +808,20 @@ def build_arg_parser(add_help=True):
         help="explicit experiment directory under which log.txt and checkpoints/ reside",
     )
 
-    # --- Forecasting window config ---
+    # --- Forecasting window ---
     parser.add_argument("--seq_len", type=int, default=96, help="input sequence length")
     parser.add_argument("--label_len", type=int, default=48, help="start token length")
     parser.add_argument(
         "--pred_len", type=int, default=96, help="prediction sequence length"
     )
     parser.add_argument(
-        "--seasonal_patterns", type=str, default="Monthly", help="subset for M4"
-    )
-    parser.add_argument(
         "--inverse", action="store_true", help="inverse output data", default=False
     )
 
-    # --- Task-specific (imputation / anomaly) ---
-    parser.add_argument("--mask_rate", type=float, default=0.25, help="mask ratio")
-    parser.add_argument(
-        "--anomaly_ratio", type=float, default=0.25, help="prior anomaly ratio (%)"
-    )
-
-    # --- Model architecture (not all models use all) ---
-    parser.add_argument(
-        "--expand", type=int, default=2, help="expansion factor for Mamba"
-    )
-    parser.add_argument(
-        "--d_conv", type=int, default=4, help="conv kernel size for Mamba"
-    )
-    parser.add_argument("--num_kernels", type=int, default=6, help="for Inception")
-    parser.add_argument("--channel_limit", type=int, default=-1, help="limit the number of channels to load, -1 for all")
+    # --- Shared model IO dimensions ---
     parser.add_argument("--enc_in", type=int, default=7, help="encoder input size")
-    parser.add_argument("--dec_in", type=int, default=7, help="decoder input size")
-    parser.add_argument("--c_out", type=int, default=7, help="output size")
-    parser.add_argument("--d_model", type=int, default=16, help="dimension of model")
-    parser.add_argument("--n_heads", type=int, default=2, help="num of heads")
-    parser.add_argument("--e_layers", type=int, default=2, help="num of encoder layers")
-    parser.add_argument("--d_layers", type=int, default=1, help="num of decoder layers")
-    parser.add_argument("--d_ff", type=int, default=32, help="dimension of fcn")
-    parser.add_argument("--factor", type=int, default=1, help="attn factor")
-    parser.add_argument("--dropout", type=float, default=0.1, help="dropout")
-    parser.add_argument(
-        "--embed",
-        type=str,
-        default="timeF",
-        help="time features encoding, options:[timeF, fixed, learned]",
-    )
-    parser.add_argument("--activation", type=str, default="gelu", help="activation")
-    parser.add_argument(
-        "--use_norm",
-        type=int,
-        default=1,
-        help="whether to use normalize; True 1 False 0",
-    )
-    parser.add_argument(
-        "--output_attention",
-        action="store_true",
-        help="whether to output attention in ecoder",
-    )
-    parser.add_argument("--n_period", type=int, default=3, help="Number of Periods")
 
-    # --- Retrieval backend options (shared by RAFT/PhaseFormerRA/TimeRAF etc.) ---
-    parser.add_argument(
-        "--topk", type=int, default=5, help="number of retrieved neighbors (K)"
-    )
-    parser.add_argument(
-        "--retrieval_backend",
-        type=str,
-        default="default",
-        help="retrieval backend: [default|faiss|mse|cosine|torch]",
-    )
+    # --- Retrieval shared knobs used by ConcatRetrievalRA / ConcatGateRA ---
     parser.add_argument(
         "--normalize_embeddings",
         type=bool,
@@ -1208,40 +841,10 @@ def build_arg_parser(add_help=True):
         help="Max batch size per encode pass to limit peak memory",
     )
     parser.add_argument(
-        "--faiss_index",
-        type=str,
-        default="ivf_flat",
-        help="faiss index type: [flat|ivf_flat|ivf_pq]",
-    )
-    parser.add_argument(
-        "--faiss_metric",
-        type=str,
-        default="l2",
-        help="faiss metric: [l2|ip] (ip with normalized vectors equals cosine)",
-    )
-    parser.add_argument("--faiss_nlist", type=int, default=4096, help="faiss IVF nlist")
-    parser.add_argument(
-        "--faiss_nprobe", type=int, default=16, help="faiss IVF nprobe at query time"
-    )
-    parser.add_argument(
-        "--faiss_pq_m", type=int, default=64, help="faiss PQ m (subquantizers)"
-    )
-    parser.add_argument(
-        "--faiss_pq_bits", type=int, default=8, help="faiss PQ bits per code"
-    )
-    parser.add_argument(
         "--retrieval_cache_dir",
         type=str,
         default="./cache/retrieval",
         help="directory to store retrieval caches and indices",
-    )
-
-    # --- Candidate weighting options ---
-    parser.add_argument(
-        "--candidate_weight_tau",
-        type=float,
-        default=0.1,
-        help="Temperature τ for candidate softmax weighting at model-level (e.g., RAFT)",
     )
 
     # --- Optimization / training loop ---
@@ -1252,9 +855,6 @@ def build_arg_parser(add_help=True):
     parser.add_argument("--train_epochs", type=int, default=10, help="train epochs")
     parser.add_argument(
         "--batch_size", type=int, default=32, help="batch size of train input data"
-    )
-    parser.add_argument(
-        "--patience", type=int, default=10, help="early stopping patience"
     )
     parser.add_argument(
         "--learning_rate", type=float, default=0.001, help="optimizer learning rate"
@@ -1298,19 +898,13 @@ def build_arg_parser(add_help=True):
         help="auto-pick least busy GPU; use --no-gpu_auto to disable",
     )
     parser.add_argument(
-        "--strict_physical_device",
-        action=BooleanOptionalAction,
-        default=False,
-        help="verify selected physical GPU ordinal is valid; use --no-strict_physical_device to disable",
-    )
-    parser.add_argument(
         "--use_multi_gpu", action="store_true", help="use multiple gpus", default=False
     )
     parser.add_argument(
         "--devices", type=str, default="0,1,2,3", help="device ids of multile gpus"
     )
 
-    # --- Data augmentation ---
+    # --- Data augmentation (used by data_provider via utils.augmentation) ---
     parser.add_argument(
         "--augmentation_ratio", type=int, default=0, help="How many times to augment"
     )
@@ -1414,9 +1008,18 @@ def build_arg_parser(add_help=True):
 
 
 if __name__ == "__main__":
-    # --- CLI parser bootstrap ---
-    parser = build_arg_parser()
-    args = parser.parse_args()
+    # --- YAML config bootstrap ---
+    bootstrap = argparse.ArgumentParser(
+        description="Run forecasting experiment from YAML config"
+    )
+    bootstrap.add_argument(
+        "--config",
+        type=str,
+        required=True,
+        help="Path to YAML config file",
+    )
+    bootstrap_args = bootstrap.parse_args()
+    args = _load_args_from_yaml(bootstrap_args.config)
 
     # --- Seed all RNGs for reproducibility ---
     _set_global_seed(args.seed)
@@ -1436,27 +1039,7 @@ if __name__ == "__main__":
         for ii in range(args.itr):
             # --- Configure experiment run ---
             exp = Exp(args)
-            setting = "{}_{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_{}".format(
-                args.task_name,
-                args.model_id,
-                args.model,
-                args.data,
-                args.des,
-                args.features,
-                args.seq_len,
-                args.label_len,
-                args.pred_len,
-                args.d_model,
-                args.n_heads,
-                args.e_layers,
-                args.d_layers,
-                args.d_ff,
-                args.expand,
-                args.d_conv,
-                args.factor,
-                args.embed,
-                ii,
-            )
+            setting = _build_setting(args, ii)
 
             print(
                 ">>>>>>>start training : {}>>>>>>>>>>>>>>>>>>>>>>>>>>".format(setting)
@@ -1488,27 +1071,7 @@ if __name__ == "__main__":
         args.eval_checkpoint = ckpt_path
 
         ii = 0
-        setting = "{}_{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_{}".format(
-            args.task_name,
-            args.model_id,
-            args.model,
-            args.data,
-            args.des,
-            args.features,
-            args.seq_len,
-            args.label_len,
-            args.pred_len,
-            args.d_model,
-            args.n_heads,
-            args.e_layers,
-            args.d_layers,
-            args.d_ff,
-            args.expand,
-            args.d_conv,
-            args.factor,
-            args.embed,
-            ii,
-        )
+        setting = _build_setting(args, ii)
         exp = Exp(args)
 
         print(">>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<".format(setting))

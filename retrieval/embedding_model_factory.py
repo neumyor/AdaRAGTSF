@@ -322,6 +322,10 @@ def build_embedding_model(config: Dict[str, Any], seq_len: int) -> torch.nn.Modu
         keep_steps = int(config.get('keep_steps', 32))
         return TailFocusEmbedding(seq_len=seq_len, keep_steps=keep_steps)
 
+    if model_type == 'nearby_emphasis':
+        keep_steps = int(config.get('last_values', config.get('keep_steps', 32)))
+        return TailFocusEmbedding(seq_len=seq_len, keep_steps=keep_steps)
+
     if model_type == 'pacf':
         data_config = config.get('data_config')
         if not isinstance(data_config, dict):

@@ -1,28 +1,22 @@
 import os
 import torch
 from models import PhaseFormer
-from models import FITS
-from models import CycleNet
 from models import ConcatRetrievalRA
 from models import ConcatRA
 from models import ConcatGateRA
-# from models import xLSTMMixer
-from models import PosEmbRA
-from models import DLinear
 from models import PatchTST
+from models import SegRNN
+from models import TSMixer
 
 
 MODEL_REGISTRY = {
     'PhaseFormer': PhaseFormer,
-    'FITS': FITS,
-    'CycleNet': CycleNet,
     'ConcatRetrievalRA': ConcatRetrievalRA,
     'ConcatRA': ConcatRA,
     'ConcatGateRA': ConcatGateRA,
-    # 'xLSTMMixer': xLSTMMixer,
-    'PosEmbRA': PosEmbRA,
-    'DLinear': DLinear,
     'PatchTST': PatchTST,
+    'SegRNN': SegRNN,
+    'TSMixer': TSMixer,
 }
 
 

@@ -22,7 +22,7 @@ import torch
 from tqdm import tqdm
 
 from retrieval.embedding_model_factory import build_embedding_model
-from retrieval.process import FaissRetrieval
+from retrieval.process import FaissRetrieval, FaissRetrievalV2, FaissRetrievalV3
 from contracts.retrieval import IRetrievalProcess
 
 
@@ -137,6 +137,7 @@ class _RetrieverFactory:
                  channels: int,
                  hidden_dim: int,
                  retriever_index_params: Dict[str, Any],
+                 retriever_impl: str,
                  model: Any,
                  device: torch.device,
                  normalize_embeddings: bool,
@@ -144,6 +145,7 @@ class _RetrieverFactory:
         self.channels = int(channels)
         self.hidden_dim = int(hidden_dim)
         self.retriever_index_params = dict(retriever_index_params or {'index': 'flat'})
+        self.retriever_impl = str(retriever_impl or 'faiss').lower()
         self.model = model
         self.device = device
         self.normalize_embeddings = bool(normalize_embeddings)
@@ -158,15 +160,27 @@ class _RetrieverFactory:
         return y.astype(np.float32, copy=False)
 
     def build(self) -> List[IRetrievalProcess]:
+        if self.retriever_impl in ('faiss_v3', 'v3'):
+            retriever_cls = FaissRetrievalV3
+        elif self.retriever_impl in ('faiss_v2', 'v2'):
+            retriever_cls = FaissRetrievalV2
+        else:
+            retriever_cls = FaissRetrieval
         retrievers: List[IRetrievalProcess] = []
         for _ in range(self.channels):
-            retr = FaissRetrieval(params=self.retriever_index_params)
+            retr = retriever_cls(params=self.retriever_index_params)
             retr.metric = 'l2'
             retr.begin_index(dim=self.hidden_dim, metric='l2', params=self.retriever_index_params)
             retrievers.append(retr)
         return retrievers
 
-    def encode_corpus(self, retrievers: List[IRetrievalProcess], corpus_tensor: torch.Tensor, chunk: int = 64) -> Any:
+    def encode_corpus(
+        self,
+        retrievers: List[IRetrievalProcess],
+        corpus_tensor: torch.Tensor,
+        corpus_time_pairs: Optional[List[Tuple[Tuple, Tuple]]] = None,
+        chunk: int = 64,
+    ) -> Any:
         if self.model is None:
             raise RuntimeError('RetrievalBuilder requires a model with .encode() to build FAISS indices')
 
@@ -204,8 +218,14 @@ class _RetrieverFactory:
 
                 if self.normalize_embeddings:
                     H_chunk = self._zscore_np(H_chunk, axis=2, eps=self.normalize_eps)
+
+                meta_chunk: Optional[List[Dict[str, Any]]] = None
+                if corpus_time_pairs is not None:
+                    pair_chunk = corpus_time_pairs[s:e]
+                    meta_chunk = [{'time_pair': pair} for pair in pair_chunk]
+
                 for c in range(self.channels):
-                    retrievers[c].add(H_chunk[:, c, :])
+                    retrievers[c].add(H_chunk[:, c, :], meta=meta_chunk)
 
         return self.model
 
@@ -237,25 +257,27 @@ class _QueryPrecomputer:
         y = (x - mu) / sd
         return y.astype(np.float32, copy=False)
 
-    def _build_exclusion_lists(self,
-                               query_pairs: List[Tuple[Tuple, Tuple]],
-                               train_pairs: List[Tuple[Tuple, Tuple]],
-                               enforce_time: bool) -> List[List[int]]:
-        if not enforce_time:
-            return [[] for _ in range(len(query_pairs))]
-
-        excl_lists: List[List[int]] = []
-        for i in tqdm(range(len(query_pairs)), desc='RetrievalBuilder: precomputing exclusion lists'):
-            earliest_q, _ = query_pairs[i]
-            ex_list = [j for j, (_, e_j) in enumerate(train_pairs) if e_j > earliest_q]
-            excl_lists.append(ex_list)
-        return excl_lists
+    @staticmethod
+    def _build_filters_for_batch(
+        query_pairs: List[Tuple[Tuple, Tuple]],
+        s: int,
+        e: int,
+        retrieval_target: str,
+    ) -> List[Optional[Dict[str, Any]]]:
+        if retrieval_target != 'values':
+            return [None] * (e - s)
+        out: List[Optional[Dict[str, Any]]] = []
+        for i in range(s, e):
+            out.append({
+                'retrieval_target': retrieval_target,
+                'query_time_pair': query_pairs[i],
+            })
+        return out
 
     def precompute(self,
                    split: str,
                    query_tensor: torch.Tensor,
                    query_pairs: List[Tuple[Tuple, Tuple]],
-                   train_pairs: List[Tuple[Tuple, Tuple]],
                    retrieval_target: str,
                    batch_queries: Optional[int] = None) -> Dict[str, np.ndarray]:
         C = int(self.channels)
@@ -264,7 +286,6 @@ class _QueryPrecomputer:
         nn_idx = np.zeros((C, N, K), dtype=np.int32)
 
         bq = int(batch_queries) if batch_queries is not None else min(16, max(1, N))
-        excl_lists = self._build_exclusion_lists(query_pairs, train_pairs, enforce_time=(retrieval_target == 'values'))
 
         for s in tqdm(range(0, N, bq), desc=f"RetrievalBuilder: precomputing Top-K neighbors in {split}, batch_queries={bq}"):
             e = min(N, s + bq)
@@ -287,12 +308,10 @@ class _QueryPrecomputer:
             if self.normalize_embeddings:
                 Q = self._zscore_np(Q, axis=2, eps=self.normalize_eps)
 
+            filters_list = self._build_filters_for_batch(query_pairs, s, e, retrieval_target)
+
             for c in range(C):
                 Q_c = Q[:, c, :]
-                filters_list: List[Optional[Dict[str, List[int]]]] = []
-                for i in range(s, e):
-                    ex_list = excl_lists[i]
-                    filters_list.append({'exclude_indices': ex_list} if ex_list else None)
 
                 results = self.retrievers[c].retrieve_batch(Q_c, top_k=K, filters_list=filters_list)
                 for bi in range(e - s):
@@ -438,7 +457,7 @@ class _NeighborInspector:
 
 
 class RetrievalBuilder:
-    def __init__(self, retrieval_builder_config: Dict[str, Any], model: Any) -> None:
+    def __init__(self, retrieval_builder_config: Dict[str, Any], model: Any=None) -> None:
         """Create a RetrievalBuilder from a single config dict and a model instance.
 
         Parameters
@@ -454,7 +473,10 @@ class RetrievalBuilder:
               * hidden_dim: int (from model.hidden_dim if omitted) target embedding width.
               * topk: int (5) number of neighbors stored per query.
               * kb_stride: int (1) downsampling factor for the train knowledge base.
-              * retriever_index_params: Dict ({"index": "flat"}) FAISS index settings.
+                            * retriever_index_params: Dict ({"index": "flat"}) FAISS index settings;
+                                v3 supports "flat", "hnsw_flat", "ivf_flat", "ivf_pq" with optional
+                                keys like nprobe/nlist/pq_m/pq_nbits/ef_search/ef_construction.
+              * retriever_impl: str ("faiss_v2") retrieval backend: "faiss", "faiss_v2", or "faiss_v3".
               * normalize_embeddings: bool (False) enables per-channel z-score on embeddings.
               * normalize_eps: float (1e-6) numerical guard for normalization.
               * retrieval_target: str ("values") choose between values or futures for indexing.
@@ -502,6 +524,7 @@ class RetrievalBuilder:
         self.topk = int(self.config.get('topk', 5))
         self.kb_stride = int(self.config.get('kb_stride', 1))
         self.retriever_index_params = self.config.get('retriever_index_params', {'index': 'flat'})
+        self.retriever_impl = str(self.config.get('retriever_impl', 'faiss_v2')).lower()
         self.normalize_embeddings = bool(self.config.get('normalize_embeddings', False))
         self.normalize_eps = float(self.config.get('normalize_eps', 1e-6))
         self.retrieval_target = str(self.config.get('retrieval_target', 'values'))
@@ -532,7 +555,7 @@ class RetrievalBuilder:
             f"{self.additional_signature}_"
             f"tr{train_len}_va{valid_len}_te{test_len}_"
             f"sl{self.seq_len}_pl{self.pred_len}_{channels_str}_topk{K}_metricl2_hidden{self.hidden_dim}_stride{self.kb_stride}"
-            f"_normHz{1 if self.normalize_embeddings else 0}_target{self.retrieval_target}"
+            f"_normHz{1 if self.normalize_embeddings else 0}_target{self.retrieval_target}_retr{self.retriever_impl}"
         )
         return sig
 
@@ -624,6 +647,7 @@ class RetrievalBuilder:
             channels=self.channels,
             hidden_dim=self.hidden_dim,
             retriever_index_params=self.retriever_index_params,
+            retriever_impl=self.retriever_impl,
             model=self.model,
             device=self.device,
             normalize_embeddings=self.normalize_embeddings,
@@ -633,6 +657,7 @@ class RetrievalBuilder:
         self.model = retriever_factory.encode_corpus(
             retrievers,
             corpus_tensor=tr_corpus_vals if self.retrieval_target == 'values' else tr_corpus_futs,
+            corpus_time_pairs=tr_corpus_pairs,
             chunk=min(self.max_encode_batch, 64),
         )
         self.retrievers = retrievers
@@ -653,13 +678,13 @@ class RetrievalBuilder:
         query_tensor_valid = va_vals if self.retrieval_target == 'values' else va_futs
         query_tensor_test = te_vals if self.retrieval_target == 'values' else te_futs
         self.retrieval_dict['train'] = query_precomputer.precompute(
-            'train', query_tensor_train, tr_pairs, tr_corpus_pairs, self.retrieval_target, batch_queries=32
+            'train', query_tensor_train, tr_pairs, self.retrieval_target, batch_queries=32
         )
         self.retrieval_dict['valid'] = query_precomputer.precompute(
-            'valid', query_tensor_valid, va_pairs, tr_corpus_pairs, self.retrieval_target, batch_queries=32
+            'valid', query_tensor_valid, va_pairs, self.retrieval_target, batch_queries=32
         )
         self.retrieval_dict['test'] = query_precomputer.precompute(
-            'test', query_tensor_test, te_pairs, tr_corpus_pairs, self.retrieval_target, batch_queries=32
+            'test', query_tensor_test, te_pairs, self.retrieval_target, batch_queries=32
         )
 
         cache_manager.save(self.kb_dict, self.retrieval_dict)

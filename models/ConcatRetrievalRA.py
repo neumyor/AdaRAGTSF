@@ -16,57 +16,20 @@ Concatenation schemes (select via configs.concat_scheme):
 from __future__ import annotations
 
 import os
-from typing import Dict, List, Optional, Tuple, Union
-from tqdm import tqdm
+import importlib
+from typing import Any, Dict, List, Optional, Tuple
 from easydict import EasyDict
 
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import logging
 
-from retrieval.retrieval_builder import RetrievalBuilder
-from models.PhaseFormer import Model as BackboneModel
+from retrieval.retrieval_builder_v2 import RetrievalBuilder
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.StreamHandler())
 logger.addHandler(logging.FileHandler("ConcatRetrievalRA.log"))
-
-
-class IdentityModel(nn.Module):
-    """
-    Identity model for raw sequence retrieval.
-    The encode method directly returns the input as embeddings.
-    Assumes input shape (B, C, L) and outputs (B, C, L) as embeddings.
-    """
-
-    def __init__(self, channels: int, seq_len: int):
-        super().__init__()
-        self.channels = channels
-        self.seq_len = seq_len
-
-    def encode(self, x: torch.Tensor) -> torch.Tensor:
-        # x: (B, C, L)
-        # For identity, return x directly as (B, C, L)
-        return x
-    
-class NearbyEmphasisModel(nn.Module):
-    """
-    A model that emphasizes nearby time steps in the input sequence.
-    This is a placeholder for more complex logic.
-    """
-
-    def __init__(self, channels: int, seq_len: int, last_values: int = 40):
-        super().__init__()
-        self.channels = channels
-        self.seq_len = seq_len
-        self.last_values = last_values
-
-    def encode(self, x: torch.Tensor) -> torch.Tensor:
-        zeros = torch.zeros_like(x)
-        zeros[:, :, -self.last_values:] = x[:, :, -self.last_values:]
-        return zeros
 
 
 class Model(nn.Module):
@@ -90,22 +53,105 @@ class Model(nn.Module):
         "scheme_d": "no_future",
     }
 
-    def __init__(self, configs, individual: bool = False):
-        super(Model, self).__init__()
+    _BACKBONE_REGISTRY = {
+        "PhaseFormer": ("models.PhaseFormer", "Model"),
+        "PatchTST": ("models.PatchTST", "Model"),
+        "SegRNN": ("models.SegRNN", "Model"),
+        "TSMixer": ("models.TSMixer", "Model"),
+    }
 
-        # --- Core settings ---
+    @classmethod
+    def _resolve_backbone_model_class(cls, model_name: str):
+        """Resolve backbone model class by name with a small registry + dynamic fallback."""
+        if not model_name or not str(model_name).strip():
+            raise ValueError("backbone_model_class must be a non-empty string")
+
+        canonical_name = str(model_name).strip()
+        if canonical_name in cls._BACKBONE_REGISTRY:
+            module_name, symbol_name = cls._BACKBONE_REGISTRY[canonical_name]
+        else:
+            module_name, symbol_name = f"models.{canonical_name}", "Model"
+
+        try:
+            module = importlib.import_module(module_name)
+        except Exception as exc:
+            known = ", ".join(sorted(cls._BACKBONE_REGISTRY.keys()))
+            raise ImportError(
+                f"Failed to import backbone module '{module_name}' for backbone_model_class={canonical_name}. "
+                f"Known registered backbones: [{known}]"
+            ) from exc
+
+        if not hasattr(module, symbol_name):
+            raise AttributeError(
+                f"Backbone module '{module_name}' does not expose symbol '{symbol_name}'"
+            )
+
+        return getattr(module, symbol_name)
+
+    def _validate_backbone_init_params(self, merged_cfg: EasyDict) -> None:
+        """Validate essential backbone params after merge for clearer early errors."""
+        if self.backbone_model_class == "PatchTST":
+            required = [
+                "d_model",
+                "dropout",
+                "factor",
+                "n_heads",
+                "d_ff",
+                "activation",
+                "e_layers",
+                "enc_in",
+                "pred_len",
+                "task_name",
+            ]
+            missing = [k for k in required if not hasattr(merged_cfg, k)]
+            if missing:
+                raise ValueError(
+                    "PatchTST backbone requires params in model.backbone.params (or global args): "
+                    + ", ".join(missing)
+                )
+        elif self.backbone_model_class == "SegRNN":
+            required = [
+                "d_model",
+                "dropout",
+                "seg_len",
+                "enc_in",
+                "pred_len",
+                "task_name",
+            ]
+            missing = [k for k in required if not hasattr(merged_cfg, k)]
+            if missing:
+                raise ValueError(
+                    "SegRNN backbone requires params in model.backbone.params (or global args): "
+                    + ", ".join(missing)
+                )
+        elif self.backbone_model_class == "TSMixer":
+            required = [
+                "e_layers",
+                "d_model",
+                "dropout",
+                "enc_in",
+                "pred_len",
+                "task_name",
+            ]
+            missing = [k for k in required if not hasattr(merged_cfg, k)]
+            if missing:
+                raise ValueError(
+                    "TSMixer backbone requires params in model.backbone.params (or global args): "
+                    + ", ".join(missing)
+                )
+
+    def _init_core_settings(self, configs) -> None:
         self.task_name = getattr(configs, "task_name", "long_term_forecast")
-        self.seq_len: int = int(getattr(configs, "seq_len"))
-        self.pred_len: int = int(getattr(configs, "pred_len"))
-        self.channels: int = int(getattr(configs, "enc_in"))
-        self.hidden_dim: int = int(getattr(configs, "hidden_dim", 128))
-        self.topk: int = 1  # Fixed to 1 for this model
-        self.kb_stride: int = int(getattr(configs, "kb_stride", 4))
-        # Max batch processed per encoder pass to reduce peak memory
-        self.max_encode_batch: int = int(getattr(configs, "max_encode_batch", 2048))
-        self.concat_norm_mode: str = str(
-            getattr(configs, "concat_norm_mode", "none") or "none"
-        ).lower()
+        self.seq_len = int(getattr(configs, "seq_len"))
+        self.pred_len = int(getattr(configs, "pred_len"))
+        self.channels = int(getattr(configs, "enc_in"))
+        self.hidden_dim = int(getattr(configs, "hidden_dim", 128))
+        self.topk = 1
+        self.kb_stride = int(getattr(configs, "kb_stride", 4))
+        self.max_encode_batch = int(getattr(configs, "max_encode_batch", 2048))
+
+    def _init_concat_settings(self, configs) -> None:
+        self.concat_norm_mode = str(getattr(configs, "concat_norm_mode", "none") or "none").lower()
         if self.concat_norm_mode not in {"none", "local_revin", "global_revin"}:
             raise ValueError(
                 f"Unsupported concat_norm_mode={self.concat_norm_mode};"
@@ -118,34 +164,96 @@ class Model(nn.Module):
             raise ValueError(
                 f"Unsupported concat_scheme={scheme_raw}; expected one of {sorted(self._SCHEME_SEGMENTS)}"
             )
-        self.concat_scheme: str = scheme_canonical
-        self.concat_total_len: int = self._compute_concat_len()
+        self.concat_scheme = scheme_canonical
+        self.concat_total_len = self._compute_concat_len()
 
-        # --- Retrieval encoder selection ---
-        self.use_nearby_emphasis: bool = bool(
-            getattr(configs, "use_nearby_emphasis", True)
-        )
-        nearby_last_values = int(getattr(configs, "nearby_last_values", 32))
-        if nearby_last_values <= 0:
-            raise ValueError("nearby_last_values must be positive")
-        self.nearby_last_values: int = min(self.seq_len, nearby_last_values)
-        self._retrieval_encoder_tag = (
-            f"nearby_emphasis_{self.nearby_last_values}|" if self.use_nearby_emphasis else "identity"
+    def _init_backbone_settings(self, configs) -> None:
+        self.backbone_model_class = str(
+            getattr(configs, "backbone_model_class", "PhaseFormer") or "PhaseFormer"
         )
 
-        # --- The main forecaster for all variables ---
-        self.model: nn.Module
+        raw_backbone_params = getattr(configs, "backbone_init_params", None)
+        if raw_backbone_params is None:
+            self.backbone_init_params = {}
+        elif isinstance(raw_backbone_params, dict):
+            self.backbone_init_params = dict(raw_backbone_params)
+        else:
+            raise ValueError("backbone_init_params must be a mapping/dict when provided")
 
-        # --- Embedding normalization (z-score along H) ---
-        self.normalize_embeddings: bool = bool(
-            getattr(configs, "normalize_embeddings", False)
+    def _init_retrieval_encoder_settings(self, configs) -> None:
+        raw_embedding_cfg = getattr(configs, "embedding_model", None)
+        if raw_embedding_cfg is None:
+            # Backward-compatible fallback for legacy configs.
+            use_nearby = bool(getattr(configs, "use_nearby_emphasis", True))
+            nearby_last_values = int(getattr(configs, "nearby_last_values", 32))
+            if nearby_last_values <= 0:
+                raise ValueError("nearby_last_values must be positive")
+            if use_nearby:
+                raw_embedding_cfg = {
+                    "type": "tail_focus",
+                    "keep_steps": min(self.seq_len, nearby_last_values),
+                }
+            else:
+                raw_embedding_cfg = {"type": "full_sequence"}
+
+        if not isinstance(raw_embedding_cfg, dict):
+            raise ValueError("embedding_model must be a mapping/dict when provided")
+
+        embedding_cfg: Dict[str, Any] = dict(raw_embedding_cfg)
+        model_type = str(embedding_cfg.get("type", "full_sequence") or "full_sequence").lower()
+
+        if model_type == "nearby_emphasis":
+            keep_steps = int(embedding_cfg.get("last_values", embedding_cfg.get("keep_steps", 32)))
+            model_type = "tail_focus"
+            embedding_cfg["type"] = "tail_focus"
+            embedding_cfg["keep_steps"] = min(self.seq_len, keep_steps)
+            embedding_cfg.pop("last_values", None)
+        elif model_type == "tail_focus":
+            keep_steps = int(embedding_cfg.get("keep_steps", 32))
+            if keep_steps <= 0:
+                raise ValueError("embedding_model.keep_steps must be positive for tail_focus")
+            embedding_cfg["type"] = "tail_focus"
+            embedding_cfg["keep_steps"] = min(self.seq_len, keep_steps)
+        else:
+            embedding_cfg["type"] = model_type
+
+        self.embedding_model_config = embedding_cfg
+        self._retrieval_encoder_tag = self._embedding_model_tag(self.embedding_model_config)
+        self.retriever_impl = str(getattr(configs, "retriever_impl", "faiss_v2") or "faiss_v2").lower()
+
+    @staticmethod
+    def _embedding_model_tag(embedding_cfg: Dict[str, Any]) -> str:
+        model_type = str(embedding_cfg.get("type", "full_sequence"))
+        if model_type == "tail_focus":
+            return f"tail_focus_{int(embedding_cfg.get('keep_steps', 0))}"
+        if model_type == "pacf":
+            return f"pacf_k{int(embedding_cfg.get('keep_steps', 0))}"
+        if model_type == "weighted":
+            metric = str(embedding_cfg.get("metric", "acf")).lower()
+            return f"weighted_{metric}"
+        return model_type
+
+    def _build_retrieval_signature(self) -> str:
+        return (
+            f"concat_ra_v2_"
+            f"sl{self.seq_len}_pl{self.pred_len}_c{self.channels}_"
+            f"kb{self.kb_stride}_topk{self.topk}_"
+            f"norm{self.concat_norm_mode}_"
+            f"enc{self._retrieval_encoder_tag}_"
+            f"retr{self.retriever_impl}"
         )
-        self.normalize_eps: float = float(getattr(configs, "normalize_eps", 1e-6))
 
-        # --- Difficulty-aware gating controls ---
-        self.difficulty_mode: str = str(
-            getattr(configs, "difficulty_mode", "original") or "original"
-        ).lower()
+    def _build_embedding_model_config(self) -> Dict[str, Any]:
+        cfg = dict(self.embedding_model_config)
+        logger.info(f"[ConcatRetrievalRA] Retrieval encoder via factory: {cfg}")
+        return cfg
+
+    def _init_embedding_norm_settings(self, configs) -> None:
+        self.normalize_embeddings = bool(getattr(configs, "normalize_embeddings", False))
+        self.normalize_eps = float(getattr(configs, "normalize_eps", 1e-6))
+
+    def _init_difficulty_settings(self, configs) -> None:
+        self.difficulty_mode = str(getattr(configs, "difficulty_mode", "original") or "original").lower()
         if self.difficulty_mode not in {
             "original",
             "difficulty-hard-gate",
@@ -155,21 +263,13 @@ class Model(nn.Module):
                 f"Unsupported difficulty_mode={self.difficulty_mode}; "
                 "expected one of ['original', 'difficulty-hard-gate', 'difficulty-soft-gate']"
             )
-        self.difficulty_results_dir: Optional[str] = getattr(
-            configs, "difficulty_results_dir", None
-        )
-        self.default_difficulty_value: float = float(
-            getattr(configs, "default_difficulty_value", 0.0)
-        )
-        self.hard_gate_threshold: float = float(
-            getattr(configs, "hard_gate_threshold", 0.7)
-        )
-        self.hard_gate_low_scale: float = float(
-            getattr(configs, "hard_gate_low_scale", 0.0)
-        )
-        self.hard_gate_high_scale: float = float(
-            getattr(configs, "hard_gate_high_scale", 1.0)
-        )
+
+        self.difficulty_results_dir = getattr(configs, "difficulty_results_dir", None)
+        self.default_difficulty_value = float(getattr(configs, "default_difficulty_value", 0.0))
+        self.hard_gate_threshold = float(getattr(configs, "hard_gate_threshold", 0.7))
+        self.hard_gate_low_scale = float(getattr(configs, "hard_gate_low_scale", 0.0))
+        self.hard_gate_high_scale = float(getattr(configs, "hard_gate_high_scale", 1.0))
+
         soft_gate_hidden = int(getattr(configs, "soft_gate_hidden_dim", 16))
         if self.difficulty_mode == "difficulty-soft-gate":
             self.soft_gate_mlp = nn.Sequential(
@@ -180,51 +280,61 @@ class Model(nn.Module):
         else:
             self.soft_gate_mlp = None
 
-        
-        # Initialize new forecaster BackboneModel
-        # Set seq_len to concatenated length for proper initialization
-        configs_concat = EasyDict(vars(configs))
-        configs_concat["seq_len"] = self.concat_total_len
-        configs_concat["use_revin"] = False  # Disable RevIN for the backbone forecaster
-        self.model = BackboneModel(configs_concat)
-
-        # --- KB and retrieval caches ---
-        # kb_dict[split]['values']: torch.FloatTensor (N_split, seq_len, C) on CPU
-        # retrieval_dict[split]['nn_time_idx']: np.ndarray (C, N_split, topk)
-        self.kb_dict: Dict[str, Dict[str, torch.Tensor]] = {}
-        self.retrieval_dict: Dict[str, Dict[str, np.ndarray]] = {}
-
-        # Split-wise time pairs for convenience
-        self._split_time_pairs: Dict[str, List[Tuple[Tuple, Tuple]]] = {}
-
-        # Cache control: allow override via configs
-        cache_dir_override = str(getattr(configs, "retrieval_cache_dir", "") or "").strip()
-        if cache_dir_override:
-            self._cache_dir = cache_dir_override
-        else:
-            self._cache_dir = os.path.join(
-                "./cache", f"concat_retrieval_ra_{self._retrieval_encoder_tag}"
-            )
-        os.makedirs(self._cache_dir, exist_ok=True)
-
-        # Normalization statistics placeholders
-        self.global_mean: Optional[torch.Tensor] = None
-        self.global_std: Optional[torch.Tensor] = None
-
-        # Difficulty metadata caches
         self.sample_difficulty: Dict[str, Optional[torch.Tensor]] = {
             "train": None,
             "valid": None,
             "test": None,
         }
-        self.difficulty_file_suffix: str = str(
-            getattr(configs, "difficulty_file_suffix", "difficulty_normalized")
-        )
-        self.difficulty_dataset_label: Optional[str] = getattr(
-            configs, "difficulty_dataset_label", None
-        )
+        self.difficulty_file_suffix = str(getattr(configs, "difficulty_file_suffix", "difficulty_normalized"))
+        self.difficulty_dataset_label = getattr(configs, "difficulty_dataset_label", None)
 
-        self._prepared: bool = False
+    def _build_backbone_model(self, configs) -> None:
+        configs_concat = EasyDict(vars(configs))
+        configs_concat.update(self.backbone_init_params)
+        configs_concat["seq_len"] = self.concat_total_len
+
+        if self.backbone_model_class == "PhaseFormer" and "use_revin" not in self.backbone_init_params:
+            configs_concat["use_revin"] = False
+
+        self._validate_backbone_init_params(configs_concat)
+        backbone_cls = self._resolve_backbone_model_class(self.backbone_model_class)
+        self.model = backbone_cls(configs_concat)
+        logger.info(f"[ConcatRetrievalRA] Backbone model: {self.backbone_model_class}")
+
+    def _init_cache_and_runtime_state(self, configs) -> None:
+        self.kb_dict: Dict[str, Dict[str, torch.Tensor]] = {}
+        self.retrieval_dict: Dict[str, Dict[str, np.ndarray]] = {}
+        self._split_time_pairs: Dict[str, List[Tuple[Tuple, Tuple]]] = {}
+
+        cache_dir_override = str(getattr(configs, "retrieval_cache_dir", "") or "").strip()
+        if cache_dir_override:
+            self._cache_dir = cache_dir_override
+        else:
+            self._cache_dir = os.path.join("./cache", f"concat_retrieval_ra_{self._retrieval_encoder_tag}")
+        os.makedirs(self._cache_dir, exist_ok=True)
+
+        self.global_mean: Optional[torch.Tensor] = None
+        self.global_std: Optional[torch.Tensor] = None
+        self._prepared = False
+
+    def __init__(self, configs, individual: bool = False):
+        super(Model, self).__init__()
+
+        self._init_core_settings(configs)
+        self._init_concat_settings(configs)
+        self._init_backbone_settings(configs)
+        self._init_retrieval_encoder_settings(configs)
+        self._init_embedding_norm_settings(configs)
+        self._init_difficulty_settings(configs)
+        self._build_backbone_model(configs)
+        self._init_cache_and_runtime_state(configs)
+
+    def _forward_backbone(self, x_concat: torch.Tensor) -> torch.Tensor:
+        """Run backbone forward with a signature compatible call for different models."""
+        try:
+            return self.model.forward(x_concat, None, None, None)
+        except TypeError:
+            return self.model.forward(x_concat)
 
     # -----------------------------
     # Utilities
@@ -441,39 +551,24 @@ class Model(nn.Module):
             "seq_len": int(self.seq_len),
             "pred_len": int(self.pred_len),
             "channels": int(self.channels),
-            "hidden_dim": int(self.seq_len),  # Use seq_len as hidden_dim for IdentityModel
+            "signature": self._build_retrieval_signature(),
             "topk": int(self.topk),
             "kb_stride": int(self.kb_stride),
+            "retriever_impl": self.retriever_impl,
             "retriever_index_params": {"index": "flat"},
             "normalize_embeddings": bool(self.normalize_embeddings),
             "normalize_eps": float(self.normalize_eps),
             "max_encode_batch": int(self.max_encode_batch),
-            "device": getattr(self.model, "device", None),
             "cache_dir": self._cache_dir,
+            "embedding_model": self._build_embedding_model_config(),
         }
 
         logger.info(
             "[ConcatRetrievalRA] Using RetrievalBuilder to prepare dataset and build indices..."
         )
-        if self.use_nearby_emphasis:
-            encoder_model = NearbyEmphasisModel(
-                channels=rb_config["channels"],
-                seq_len=rb_config["seq_len"],
-                last_values=self.nearby_last_values,
-            )
-            logger.info(
-                f"[ConcatRetrievalRA] Retrieval encoder: NearbyEmphasisModel(last_values={self.nearby_last_values})"
-            )
-        else:
-            encoder_model = IdentityModel(
-                channels=rb_config["channels"],
-                seq_len=rb_config["seq_len"],
-            )
-            logger.info("[ConcatRetrievalRA] Retrieval encoder: IdentityModel")
-
         rb = RetrievalBuilder(
             rb_config,
-            model=encoder_model,
+            model=None,
         )
         rb.build_if_needed(train_data, valid_data, test_data)
 
@@ -513,6 +608,83 @@ class Model(nn.Module):
     # -----------------------------
     # Forward / forecast
     # -----------------------------
+    def _resolve_forecast_stats(
+        self,
+        x_in: torch.Tensor,
+        device: torch.device,
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        local_mean: Optional[torch.Tensor] = None
+        local_std: Optional[torch.Tensor] = None
+        if self.concat_norm_mode in {"local_revin", "global_revin"}:
+            local_mean = x_in.mean(dim=1)
+            local_std = x_in.std(dim=1).clamp_min(self.normalize_eps)
+
+        global_mean: Optional[torch.Tensor] = None
+        global_std: Optional[torch.Tensor] = None
+        if self.concat_norm_mode == "global_revin":
+            if self.global_mean is None or self.global_std is None:
+                raise RuntimeError("ConcatRetrievalRA(global_revin): global statistics not prepared")
+            global_mean = self.global_mean.to(device)
+            global_std = self.global_std.to(device)
+
+        return local_mean, local_std, global_mean, global_std
+
+    def _gather_neighbor_indices(
+        self,
+        nn_store: np.ndarray,
+        index: torch.Tensor,
+        channels: int,
+    ) -> torch.Tensor:
+        idx_np = index.detach().cpu().numpy().astype(np.int64)
+        nn_idx_all = np.stack([nn_store[c, idx_np, :] for c in range(channels)], axis=0)
+        return torch.from_numpy(nn_idx_all.astype(np.int64)).clamp(min=0)
+
+    def _normalize_concat_segments(
+        self,
+        nbr_hist: torch.Tensor,
+        nbr_fut: torch.Tensor,
+        cur_hist: torch.Tensor,
+        c: int,
+        local_mean: Optional[torch.Tensor],
+        local_std: Optional[torch.Tensor],
+        global_mean: Optional[torch.Tensor],
+        global_std: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.concat_norm_mode == "local_revin":
+            assert local_mean is not None and local_std is not None
+            mean_c = local_mean[:, c].unsqueeze(1)
+            std_c = local_std[:, c].unsqueeze(1)
+            nbr_hist = (nbr_hist - mean_c) / std_c
+            nbr_fut = (nbr_fut - mean_c) / std_c
+            cur_hist = (cur_hist - mean_c) / std_c
+        elif self.concat_norm_mode == "global_revin":
+            assert local_mean is not None and local_std is not None
+            assert global_mean is not None and global_std is not None
+            mean_c = local_mean[:, c].unsqueeze(1)
+            std_c = local_std[:, c].unsqueeze(1)
+            g_mean = global_mean[c]
+            g_std = global_std[c]
+            nbr_hist = (nbr_hist - g_mean) / g_std
+            nbr_fut = (nbr_fut - g_mean) / g_std
+            cur_hist = (cur_hist - mean_c) / std_c
+        return nbr_hist, nbr_fut, cur_hist
+
+    def _build_concat_seq(
+        self,
+        nbr_hist: torch.Tensor,
+        nbr_fut: torch.Tensor,
+        cur_hist: torch.Tensor,
+    ) -> torch.Tensor:
+        concat_segments = []
+        for segment_name in self._SCHEME_SEGMENTS[self.concat_scheme]:
+            if segment_name == "nbr_hist":
+                concat_segments.append(nbr_hist)
+            elif segment_name == "nbr_fut":
+                concat_segments.append(nbr_fut)
+            else:
+                concat_segments.append(cur_hist)
+        return torch.cat(concat_segments, dim=1)
+
     def forecast(
         self,
         x: torch.Tensor,
@@ -540,21 +712,7 @@ class Model(nn.Module):
         B, seq_len, C = x_in.shape
         device = x_in.device
 
-        local_mean: Optional[torch.Tensor] = None
-        local_std: Optional[torch.Tensor] = None
-        if self.concat_norm_mode in {"local_revin", "global_revin"}:
-            local_mean = x_in.mean(dim=1)  # (B, C)
-            local_std = x_in.std(dim=1).clamp_min(self.normalize_eps)
-
-        global_mean: Optional[torch.Tensor] = None
-        global_std: Optional[torch.Tensor] = None
-        if self.concat_norm_mode == "global_revin":
-            if self.global_mean is None or self.global_std is None:
-                raise RuntimeError(
-                    "ConcatRetrievalRA(global_revin): global statistics not prepared"
-                )
-            global_mean = self.global_mean.to(device)
-            global_std = self.global_std.to(device)
+        local_mean, local_std, global_mean, global_std = self._resolve_forecast_stats(x_in, device)
 
         batch_difficulty = self._fetch_batch_difficulty(index, mode, device)
         gate = self._compute_difficulty_gate(batch_difficulty, B, device)
@@ -574,18 +732,9 @@ class Model(nn.Module):
             "futures"
         ]  # (N_corpus, pred_len, C)
 
-        # Convert sample indices to numpy for slicing nn_store (np.ndarray)
-        idx_b_np = index.detach().cpu().numpy().astype(np.int64)
         K = int(self.topk)  # 1
         pred_len = int(self.pred_len)
-
-        # Build neighbor index tensor for all channels: (C, B, K)
-        nn_idx_list = [
-            nn_store[c, idx_b_np, :] for c in range(C)
-        ]  # list of (B,K) np arrays
-        nn_idx_all = np.stack(nn_idx_list, axis=0)  # (C,B,K)
-        nn_idx_t = torch.from_numpy(nn_idx_all.astype(np.int64))  # CPU (C,B,K)
-        nn_idx_clamped = nn_idx_t.clamp(min=0)  # (C,B,K)
+        nn_idx_clamped = self._gather_neighbor_indices(nn_store, index, C)
 
         # For each channel, concatenate segments per requested scheme
         x_concat = torch.zeros((B, self.concat_total_len, C), dtype=torch.float32, device=device)
@@ -622,33 +771,21 @@ class Model(nn.Module):
             # Current history: (B, seq_len)
             cur_hist = x_in[:, :, c]  # (B, seq_len)
 
-            if self.concat_norm_mode == "local_revin":
-                mean_c = local_mean[:, c].unsqueeze(1)
-                std_c = local_std[:, c].unsqueeze(1)
-                nbr_hist = (nbr_hist - mean_c) / std_c
-                nbr_fut = (nbr_fut - mean_c) / std_c
-                cur_hist = (cur_hist - mean_c) / std_c
-            elif self.concat_norm_mode == "global_revin":
-                mean_c = local_mean[:, c].unsqueeze(1)
-                std_c = local_std[:, c].unsqueeze(1)
-                g_mean = global_mean[c]
-                g_std = global_std[c]
-                nbr_hist = (nbr_hist - g_mean) / g_std
-                nbr_fut = (nbr_fut - g_mean) / g_std
-                cur_hist = (cur_hist - mean_c) / std_c
+            nbr_hist, nbr_fut, cur_hist = self._normalize_concat_segments(
+                nbr_hist,
+                nbr_fut,
+                cur_hist,
+                c,
+                local_mean,
+                local_std,
+                global_mean,
+                global_std,
+            )
 
             nbr_hist = nbr_hist * gate_vector
             nbr_fut = nbr_fut * gate_vector
 
-            concat_segments = []
-            for segment_name in self._SCHEME_SEGMENTS[self.concat_scheme]:
-                if segment_name == "nbr_hist":
-                    concat_segments.append(nbr_hist)
-                elif segment_name == "nbr_fut":
-                    concat_segments.append(nbr_fut)
-                else:  # cur_hist
-                    concat_segments.append(cur_hist)
-            concat_seq = torch.cat(concat_segments, dim=1)
+            concat_seq = self._build_concat_seq(nbr_hist, nbr_fut, cur_hist)
 
             # Assign to x_concat
             x_concat[:, :, c] = concat_seq
@@ -657,7 +794,7 @@ class Model(nn.Module):
                 neighbor_hist_raw[:, :, c] = raw_hist
                 neighbor_fut_raw[:, :, c] = raw_fut
 
-        y_hat = self.model.forward(x_concat)
+        y_hat = self._forward_backbone(x_concat)
 
         if self.concat_norm_mode in {"local_revin", "global_revin"}:
             assert local_mean is not None and local_std is not None

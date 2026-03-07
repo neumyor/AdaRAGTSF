@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from bisect import bisect_right
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -31,6 +32,7 @@ class FaissRetrieval(IRetrievalProcess):
         self.metric = "l2"
         self.params: Dict = params.copy() if params else {}
         self.dim = 0
+        self._corpus_end_times: List[Tuple] = []
 
     # --- Compatibility path ---
     def build_index(self, vectors: np.ndarray, meta: Optional[List[Dict]] = None) -> None:
@@ -41,69 +43,110 @@ class FaissRetrieval(IRetrievalProcess):
     # --- Incremental build API ---
     def begin_index(self, dim: int, metric: str = "l2", params: Optional[Dict] = None) -> None:
         self.dim = int(dim)
-        self.metric = metric or "l2"
+        self.metric = (metric or "l2").lower()
         self.params = params.copy() if params else {}
+        self.meta = None
+        self._corpus_end_times = []
         self.index = faiss.IndexFlatL2(self.dim) if self.metric == "l2" else faiss.IndexFlatIP(self.dim)
 
     def add(self, vectors: np.ndarray, meta: Optional[List[Dict]] = None) -> None:
         if self.index is None:
             raise RuntimeError("Index not initialized; call begin_index first")
-        self.index.add(vectors)
+
+        vectors_np = np.asarray(vectors, dtype=np.float32)
+        if vectors_np.ndim != 2:
+            raise ValueError(f"vectors must be 2D, got shape={vectors_np.shape}")
+
+        self.index.add(np.ascontiguousarray(vectors_np))
         if meta is not None:
+            if len(meta) != vectors_np.shape[0]:
+                raise ValueError(f"meta length ({len(meta)}) must match vectors rows ({vectors_np.shape[0]})")
             if self.meta is None:
                 self.meta = []
             self.meta.extend(meta)
+            for item in meta:
+                time_pair = item.get("time_pair") if isinstance(item, dict) else None
+                if time_pair is not None and len(time_pair) > 1:
+                    self._corpus_end_times.append(tuple(time_pair[1]))
+                else:
+                    self._corpus_end_times.append(tuple())
 
-    # --- Query ---
-    def retrieve(self, query_vec: np.ndarray, top_k: int = 20, filters: Optional[Dict] = None, oversample: int = 4) -> List[Dict]:
-        assert self.index is not None
-        if top_k <= 0 or self.index.ntotal == 0:
-            return []
+    @staticmethod
+    def _extract_exclude(filters: Optional[Dict]) -> set[int]:
+        if not filters:
+            return set()
+        exclude = filters.get("exclude_indices")
+        if not exclude:
+            return set()
+        return set(int(x) for x in exclude)
 
-        q = query_vec.reshape(1, -1).astype(np.float32)
+    @staticmethod
+    def _extract_allow(filters: Optional[Dict]) -> Optional[set[int]]:
+        if not filters:
+            return None
+        allow = filters.get("allow_indices")
+        if allow is None:
+            return None
+        return set(int(x) for x in allow)
 
-        # Initial k with oversampling, capped by ntotal
-        ntotal = int(self.index.ntotal)
-        k = min(max(top_k, 1) * max(oversample, 1), ntotal)
+    def _extract_upper_id(self, filters: Optional[Dict]) -> Optional[int]:
+        if not filters:
+            return None
 
-        # Get the excluded IDs
-        exclude = set(filters.get("exclude_indices", [])) if filters and filters.get("exclude_indices") else set()
+        causal_upper = filters.get("causal_upper_id")
+        if causal_upper is not None:
+            return int(causal_upper)
 
-        filtered_idx: List[tuple[int, float]] = []
+        retrieval_target = str(filters.get("retrieval_target", "values"))
+        if retrieval_target != "values":
+            return None
 
-        while True:
-            scores, idx = self.index.search(q, k)
-            scores = scores[0]
-            idx = idx[0]
+        query_pair = filters.get("query_time_pair")
+        if query_pair is None or len(query_pair) == 0:
+            return None
 
-            # Filter out excluded IDs and invalid ids (-1)
-            filtered_idx = [
-                (int(i), float(s))
-                for i, s in zip(idx.tolist(), scores.tolist())
-                if i != -1 and i not in exclude
-            ]
+        earliest_q = tuple(query_pair[0])
+        if len(self._corpus_end_times) != int(self.index.ntotal) or any(len(t) == 0 for t in self._corpus_end_times):
+            return None
+        return int(bisect_right(self._corpus_end_times, earliest_q))
 
-            if len(filtered_idx) >= top_k or k >= ntotal:
+    def _post_filter(
+        self,
+        idx_row: np.ndarray,
+        score_row: np.ndarray,
+        top_k: int,
+        upper_id: Optional[int],
+        exclude: set[int],
+        allow: Optional[set[int]],
+    ) -> List[tuple[int, float]]:
+        out: List[tuple[int, float]] = []
+        for i, s in zip(idx_row.tolist(), score_row.tolist()):
+            ii = int(i)
+            if ii == -1:
+                continue
+            if upper_id is not None and ii >= upper_id:
+                continue
+            if allow is not None and ii not in allow:
+                continue
+            if ii in exclude:
+                continue
+            out.append((ii, float(s)))
+            if len(out) >= top_k:
                 break
-            # Increase k to fetch more results, capped by ntotal
-            k = min(k * 2, ntotal)
+        return out
 
-        # Slice the results to exactly top_k
-        filtered_idx = filtered_idx[:top_k]
-
-        if not filtered_idx:
+    def _to_result(self, selected: List[tuple[int, float]]) -> List[Dict]:
+        if not selected:
             return []
 
-        # Reconstruct vectors for the selected indices
-        ids_np = np.asarray([i for i, _ in filtered_idx], dtype=np.int64)
+        ids_np = np.asarray([i for i, _ in selected], dtype=np.int64)
         cand_vecs = self._reconstruct(ids_np)
 
-        # Prepare the final result
-        result: List[Dict] = []
         kind = 'distance' if self.metric == 'l2' else 'similarity'
         metric_name = 'l2' if self.metric == 'l2' else 'ip'
 
-        for rank, (i, sc) in enumerate(filtered_idx):
+        result: List[Dict] = []
+        for rank, (i, sc) in enumerate(selected):
             vec = cand_vecs[rank]
             result.append({
                 "idx": int(i),
@@ -114,8 +157,36 @@ class FaissRetrieval(IRetrievalProcess):
                 "meta": None if self.meta is None else self.meta[i] if 0 <= i < len(self.meta) else None,
                 "rank": rank,
             })
-
         return result
+
+    # --- Query ---
+    def retrieve(self, query_vec: np.ndarray, top_k: int = 20, filters: Optional[Dict] = None, oversample: int = 4) -> List[Dict]:
+        assert self.index is not None
+        if top_k <= 0 or self.index.ntotal == 0:
+            return []
+
+        q = np.asarray(query_vec, dtype=np.float32).reshape(1, -1)
+
+        # Initial k with oversampling, capped by ntotal
+        ntotal = int(self.index.ntotal)
+        k = min(max(top_k, 1) * max(oversample, 1), ntotal)
+
+        exclude = self._extract_exclude(filters)
+        allow = self._extract_allow(filters)
+        upper_id = self._extract_upper_id(filters)
+
+        filtered_idx: List[tuple[int, float]] = []
+
+        while True:
+            scores, idx = self.index.search(q, k)
+            filtered_idx = self._post_filter(idx[0], scores[0], top_k=top_k, upper_id=upper_id, exclude=exclude, allow=allow)
+
+            if len(filtered_idx) >= top_k or k >= ntotal:
+                break
+            # Increase k to fetch more results, capped by ntotal
+            k = min(k * 2, ntotal)
+
+        return self._to_result(filtered_idx[:top_k])
 
     def _reconstruct(self, ids: np.ndarray) -> np.ndarray:
         if self.index is None:
@@ -182,11 +253,12 @@ class FaissRetrieval(IRetrievalProcess):
             raise ValueError("filters_list must be None, length 1, or match batch size")
 
         exclude_sets: List[set[int]] = []
+        allow_sets: List[Optional[set[int]]] = []
+        upper_ids: List[Optional[int]] = []
         for f in per_query:
-            if f and f.get("exclude_indices"):
-                exclude_sets.append(set(int(x) for x in f.get("exclude_indices", [])))
-            else:
-                exclude_sets.append(set())
+            exclude_sets.append(self._extract_exclude(f))
+            allow_sets.append(self._extract_allow(f))
+            upper_ids.append(self._extract_upper_id(f))
 
         ntotal = int(self.index.ntotal)
         k = min(max(top_k, 1) * max(oversample, 1), ntotal)
@@ -199,15 +271,17 @@ class FaissRetrieval(IRetrievalProcess):
             # Per-query filtering while preserving order
             all_ok = True
             for b in range(B):
-                ex = exclude_sets[b]
-                cur = [
-                    (int(i), float(s))
-                    for i, s in zip(idx[b].tolist(), scores[b].tolist())
-                    if i != -1 and i not in ex
-                ]
+                cur = self._post_filter(
+                    idx[b],
+                    scores[b],
+                    top_k=top_k,
+                    upper_id=upper_ids[b],
+                    exclude=exclude_sets[b],
+                    allow=allow_sets[b],
+                )
                 if len(cur) < top_k:
                     all_ok = False
-                selected_per_query[b] = cur[:top_k]
+                selected_per_query[b] = cur
 
             if all_ok or k >= ntotal:
                 break
@@ -223,17 +297,15 @@ class FaissRetrieval(IRetrievalProcess):
         id_to_vec = self._reconstruct_many(np.asarray(all_ids, dtype=np.int64))
 
         # Build results
-        kind = 'distance' if self.metric == 'l2' else 'similarity'
-        metric_name = 'l2' if self.metric == 'l2' else 'ip'
-
         results: List[List[Dict]] = []
         for b in range(B):
-            cur = selected_per_query[b]
+            cur = selected_per_query[b][:top_k]
             batch_out: List[Dict] = []
+            kind = 'distance' if self.metric == 'l2' else 'similarity'
+            metric_name = 'l2' if self.metric == 'l2' else 'ip'
             for rank, (i, sc) in enumerate(cur):
                 vec = id_to_vec.get(int(i))
                 if vec is None:
-                    # Should not happen, but skip defensively
                     continue
                 batch_out.append({
                     "idx": int(i),
