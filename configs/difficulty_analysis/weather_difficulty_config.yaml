@@ -1,0 +1,14 @@
+# Difficulty analysis pipeline config: Weather
+paths:
+  baseline_config: configs/weather_phaseformer_192_96.yaml
+  retrieval_config: configs/weather_concatretrievalra_phaseformer_192_96.yaml
+
+analysis:
+  dataset_tag: weather
+  difficulty_dir: ./logs/difficulty/weather_phaseformer_192_96
+  report_dir: ./logs/difficulty_analysis
+  hard_threshold: 0.8
+
+  # Used by scripts/run_difficulty_analysis.sh to auto-find latest artifacts
+  baseline_model_id_key: phaseformer_weather_192_96
+  retrieval_model_id_key: concatretrievalra_weather_192_96
