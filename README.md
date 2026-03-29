@@ -1,157 +1,197 @@
-# RAFT: Retrieval-Augmented Forecasting of Time-series
+# RAFLib
 
-[![Python 3.9](https://img.shields.io/badge/python-3.9-blue.svg)](https://www.python.org/downloads/release/python-390/)
-[![PyTorch](https://img.shields.io/badge/PyTorch-1.10.0-orange.svg)](https://pytorch.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+RAFLib 是一个面向**时间序列预测**的研究型代码库，核心方向是：
 
-这是RAFT模型的官方PyTorch实现，该论文已被**ICML 2025**接收。RAFT是一种新颖的检索增强时间序列预测方法，通过从历史数据中检索相似模式来提升预测性能。
+- 多种预测骨干模型（PhaseFormer / PatchTST / SegRNN / TSMixer）
+- 检索增强预测（ConcatRetrievalRA / ConcatGateRA）
+- 难样本分析与难度感知训练（difficulty pipeline）
+- 基于 YAML 的统一实验配置与复现实验流程
 
-📄 **论文链接**: [Retrieval-Augmented Forecasting of Time-series (RAFT)](https://arxiv.org/abs/2505.04163)
+> ⚠️ 说明：本 README 已按当前仓库实际结构重写，不再使用旧的 RAFT 项目模板描述。
 
-## 🚀 核心创新
+---
 
-- **检索增强机制**: 从训练数据中检索相似的历史时间序列片段
-- **多周期分解**: 支持多尺度周期性模式的捕获和利用
-- **高效融合**: 将检索结果与线性预测有效结合
-- **即插即用**: 可与现有时间序列预测框架轻松集成
+## 1. 当前仓库能力概览
 
-## 🏗️ 项目结构
+### 已支持模型（`run.py --model`）
 
+- `PhaseFormer`
+- `PatchTST`
+- `SegRNN`
+- `TSMixer`
+- `ConcatRetrievalRA`
+- `ConcatGateRA`
+
+### 关键机制
+
+- **检索增强**：从历史窗口构建 retrieval cache，检索相似样本辅助预测
+- **可插拔骨干**：检索增强模型可挂接不同 backbone
+- **难度估计**：支持基于误差的 difficulty 文件与 hard-gate / soft-gate 等策略
+- **统一配置**：通过 YAML 分区（experiment/data/model/training/...）驱动训练与测试
+
+---
+
+## 2. 项目结构
+
+```text
+RAFLib/
+├── configs/                 # YAML 实验配置
+├── contracts/               # 协议与抽象定义
+├── data/                    # 数据集（本地）
+├── data_provider/           # 数据加载与切分
+├── exp/                     # 训练/测试实验入口实现
+├── layers/                  # 网络层模块
+├── models/                  # 模型实现
+├── retrieval/               # 检索构建与实现
+├── scripts/                 # 批量实验与分析脚本
+├── tools/                   # 分析工具与复用函数
+├── run.py                   # 主入口（YAML 驱动）
+├── requirements.txt
+└── result_long_term_forecast.txt
 ```
-RAFT/
-├── layers/
-│   └── Retrieval.py          # 检索机制核心实现
-├── models/
-│   └── RAFT.py              # RAFT模型主体
-├── data_provider/           # 数据处理模块
-│   ├── data_factory.py      # 数据工厂
-│   └── data_loader.py       # 数据加载器
-├── exp/                     # 实验管理
-│   ├── exp_basic.py         # 基础实验类
-│   └── exp_long_term_forecasting.py  # 长期预测实验
-├── utils/                   # 工具函数
-│   ├── metrics.py           # 评估指标
-│   ├── tools.py            # 通用工具
-│   └── ...                 # 其他工具
-├── run.py                   # 主运行脚本
-└── README.md               # 项目说明
-```
 
-## 📦 环境要求
+---
 
-### 必需包
-- Python >= 3.9.13
-- PyTorch >= 1.10.0
-- NumPy >= 1.24.3
-- tqdm >= 4.65.0
-- pandas
-- scikit-learn
+## 3. 环境安装
 
-### 安装依赖
+建议使用 Python 3.10+（3.9 亦可，按依赖兼容情况调整）。
+
 ```bash
-pip install torch==1.10.0 numpy==1.24.3 tqdm==4.65.0 pandas scikit-learn
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -U pip
+pip install -r requirements.txt
 ```
 
-## 🚀 快速开始
+### PyTorch 说明
 
-### 1. 数据准备
-创建数据目录并放置数据集文件：
+`requirements.txt` 当前使用：
+
+- `torch==2.4.1`
+- `torchvision==0.19.1`
+- `torchaudio==2.4.1`
+
+并默认使用 `cu121` 源。若你的 CUDA 版本不同，请按实际环境修改安装源或版本。
+
+---
+
+## 4. 快速开始
+
+> 本仓库的 `run.py` 采用 **YAML 配置启动**，必须传 `--config`。
+
+### 4.1 训练 PhaseFormer（weather 示例）
+
 ```bash
-mkdir data
-# 将数据集文件放置到 ./data/ 目录下
+python3 run.py --config configs/weather_phaseformer_192_96.yaml
 ```
 
-### 2. 基本使用
-运行RAFT模型进行时间序列预测：
+### 4.2 训练 ConcatRetrievalRA（weather 示例）
+
 ```bash
-python run.py --data ETTh1 --seq_len 96 --pred_len 96 --n_period 3 --topk 20
+python3 run.py --config configs/weather_concatretrievalra_phaseformer_192_96.yaml
 ```
 
-### 3. 主要参数说明
-- `--data`: 数据集名称 (ETTh1, ETTh2, ETTm1, ETTm2, custom)
-- `--seq_len`: 输入序列长度 (默认: 96)
-- `--pred_len`: 预测序列长度 (默认: 96)
-- `--n_period`: 使用的周期数量 (默认: 3)
-- `--topk`: Top-K检索数量 (默认: 20)
-- `--batch_size`: 批次大小 (默认: 32)
-- `--learning_rate`: 学习率 (默认: 0.0001)
+### 4.3 评估模式（只测试）
 
-### 4. 完整示例
+在 YAML 中设置：
+
+- `experiment.is_training: 0`
+- `checkpoint.eval_checkpoint: <checkpoint路径>`
+
+然后执行：
+
 ```bash
-# ETTh1数据集，96->96预测
-python run.py --data ETTh1 --seq_len 96 --pred_len 96 --batch_size 32
-
-# ETTm1数据集，336->96预测，使用更多检索样本
-python run.py --data ETTm1 --seq_len 336 --pred_len 96 --topk 50
+python3 run.py --config <your_eval_config.yaml>
 ```
 
-## 🔧 模型配置
+---
 
-### 检索参数
-- `n_period`: 控制多周期分解的周期数量，影响模型对不同时间尺度模式的捕获能力
-- `topk`: Top-K检索数量，决定从训练集中检索多少个最相似的样本
-- `temperature`: softmax温度参数，控制检索概率分布的平滑度
+## 5. 数据准备
 
-### 训练参数
-- `train_epochs`: 训练轮数 (默认: 10)
-- `patience`: 早停耐心值 (默认: 10)
-- `learning_rate`: 学习率 (默认: 0.0001)
+仓库中已包含多个常见数据文件（如 `data/weather/weather.csv`, `data/ETT/*.csv` 等）。
 
-## 📊 支持的数据集
+若使用自定义数据，请在 YAML 的 `data` 区域设置：
 
-- **ETT系列**: ETTh1, ETTh2 (小时级), ETTm1, ETTm2 (分钟级)
-- **自定义数据集**: 支持CSV格式的时间序列数据
+- `data`（如 `custom`）
+- `root_path`
+- `data_path`
+- `features` / `target` / `freq`
 
-### 数据格式要求
-- CSV文件，第一列为时间戳
-- 数值列为时间序列特征
-- 支持多变量时间序列
+参考：`configs/concatretrievalra_example.yaml`
 
-## 🎯 模型架构
+---
 
-RAFT模型包含以下核心组件：
+## 6. YAML 配置约定（核心字段）
 
-1. **检索工具 (RetrievalTool)**
-   - 多周期时间序列分解
-   - 相似度计算和Top-K检索
-   - 概率加权融合
+`run.py` 会将 YAML 拍平并映射到命令行参数，常见分区如下：
 
-2. **RAFT模型主体**
-   - 线性预测器：提供基础预测能力
-   - 检索增强模块：利用历史相似模式
-   - 融合层：整合多种信息源
+- `experiment`: 任务类型、模型名、训练开关、随机种子等
+- `logging`: `log_root`, `log_dir`
+- `checkpoint`: `init_checkpoint`, `eval_checkpoint`
+- `data`: 数据集配置
+- `window`: `seq_len`, `label_len`, `pred_len`
+- `training`: epoch、batch size、lr、amp
+- `device`: GPU 选择策略
+- `retrieval`: cache 路径、embedding 归一化等
+- `augmentation`: 数据增强开关
+- `model`:
+  - `name`
+  - `params`
+  - （可选）`backbone.model_class` + `backbone.params`（用于检索增强模型）
 
-3. **训练策略**
-   - 预先计算检索结果以提高效率
-   - 自遮蔽机制避免数据泄露
-   - 端到端训练优化
+---
 
-## 📈 性能评估
+## 7. 输出与日志
 
-模型使用以下指标进行评估：
-- **MAE**: 平均绝对误差
-- **MSE**: 均方误差
-- **RMSE**: 均方根误差
-- **MAPE**: 平均绝对百分比误差
-- **MSPE**: 均方百分比误差
+默认输出根目录为 `./logs`，通常包含：
 
-## 🤝 致谢
+- `checkpoints/checkpoint.pth`
+- `results/*.npy`（预测、指标、索引、中间结果）
+- `log.txt`（训练日志）
 
-本项目基于 [Time-Series-Library](https://github.com/thuml/Time-Series-Library) 构建，感谢原作者的贡献。
+检索缓存默认在：
 
-## 📝 引用
+- `./cache/retrieval`
 
-如果您在研究中使用了RAFT模型，请引用我们的论文：
+---
 
-```bibtex
-@article{raft2025,
-  title={Retrieval-Augmented Forecasting of Time-series (RAFT)},
-  author={[Authors]},
-  journal={International Conference on Machine Learning (ICML)},
-  year={2025}
-}
+## 8. 常用脚本与分析工具
+
+- `scripts/`：批量实验、对比与 sweep
+- `tools/`：难度分析、邻居质量分析、embedding 评估、数据导出
+
+工具模块接口文档见：
+
+- `tools/README_TOOLS.md`
+
+---
+
+## 9. 常见问题（FAQ）
+
+### Q1: 运行时报 `python: command not found`
+请使用：
+
+```bash
+python3 run.py --config ...
 ```
 
-## 📄 许可证
+### Q2: 如何指定 GPU？
+在 YAML 的 `device` 区域设置：
 
-本项目采用MIT许可证 - 详见 [LICENSE](LICENSE) 文件。
+- `gpu_auto: false`
+- `gpu: 0`（或其他卡号）
+
+### Q3: 如何减少磁盘占用？
+主要空间来自 `logs/` 和 `cache/`，可按实验阶段清理历史 `results/*.npy` 与旧 cache。
+
+---
+
+## 10. 许可证
+
+本项目采用 MIT 许可证，见 `LICENSE`。
+
+---
+
+## 11. 致谢
+
+本仓库部分训练/数据流程继承并扩展自时间序列社区常用工程范式（如 Time-Series-Library 风格管线），并在此基础上加入检索增强与难度分析能力。
