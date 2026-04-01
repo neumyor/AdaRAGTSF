@@ -325,8 +325,25 @@ def _add_model_specific_arguments(parser):
                 kwargs=dict(
                     type=str,
                     default="faiss_v2",
-                    choices=["faiss", "faiss_v2", "v2"],
-                    help="Retrieval backend used by ConcatRetrievalRA RetrievalBuilderV2",
+                    choices=[
+                        "faiss",
+                        "faiss_v2",
+                        "v2",
+                        "faiss_v3",
+                        "v3",
+                        "faiss_v4",
+                        "v4",
+                    ],
+                    help="Retrieval backend used by ConcatRetrievalRA",
+                ),
+            ),
+            dict(
+                name="retrieval_builder_impl",
+                kwargs=dict(
+                    type=str,
+                    default="auto",
+                    choices=["auto", "v2", "v3"],
+                    help="Retrieval builder selector for ConcatRetrievalRA: auto (recommended), v2, or v3",
                 ),
             ),
             dict(
@@ -861,6 +878,37 @@ def build_arg_parser(add_help=True):
     )
     parser.add_argument("--des", type=str, default="test", help="exp description")
     parser.add_argument("--loss", type=str, default="MSE", help="loss function")
+    parser.add_argument(
+        "--loss_weighting_mode",
+        type=str,
+        default="none",
+        choices=["none", "linear", "threshold"],
+        help="Difficulty-aware training loss weighting mode",
+    )
+    parser.add_argument(
+        "--loss_weight_alpha",
+        type=float,
+        default=0.0,
+        help="Alpha for linear weighting: weight = 1 + alpha * difficulty",
+    )
+    parser.add_argument(
+        "--loss_weight_threshold",
+        type=float,
+        default=0.5,
+        help="Difficulty threshold for threshold weighting",
+    )
+    parser.add_argument(
+        "--loss_weight_high",
+        type=float,
+        default=1.5,
+        help="High weight when difficulty >= threshold (threshold mode)",
+    )
+    parser.add_argument(
+        "--loss_weight_low",
+        type=float,
+        default=1.0,
+        help="Low weight when difficulty < threshold (threshold mode)",
+    )
     parser.add_argument(
         "--lradj", type=str, default="none", help="adjust learning rate"
     )

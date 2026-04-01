@@ -224,6 +224,45 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             raise ValueError(f"Unsupported loss '{loss_name}'. Use MSE or MAE.")
         return criterion
 
+    def _resolve_train_difficulty(self, index: torch.Tensor) -> torch.Tensor:
+        backend = self.model.module if isinstance(self.model, nn.DataParallel) else self.model
+        lookup = getattr(backend, 'sample_difficulty', None)
+        if isinstance(lookup, dict):
+            train_lookup = lookup.get('train')
+            if train_lookup is not None:
+                idx_cpu = index.detach().to('cpu', dtype=torch.long)
+                values = train_lookup[idx_cpu]
+                return values.to(device=self.device, dtype=torch.float32)
+        return torch.zeros(index.shape[0], device=self.device, dtype=torch.float32)
+
+    def _compute_train_loss(self, outputs: torch.Tensor, batch_y: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+        loss_name = str(getattr(self.args, 'loss', 'MSE')).strip().upper()
+        mode = str(getattr(self.args, 'loss_weighting_mode', 'none') or 'none').strip().lower()
+        if mode == 'none':
+            if loss_name in {'MAE', 'L1'}:
+                return torch.mean(torch.abs(outputs - batch_y))
+            return torch.mean((outputs - batch_y) ** 2)
+
+        difficulty = self._resolve_train_difficulty(index)
+        if loss_name in {'MAE', 'L1'}:
+            per_sample = torch.mean(torch.abs(outputs - batch_y), dim=(1, 2))
+        else:
+            per_sample = torch.mean((outputs - batch_y) ** 2, dim=(1, 2))
+
+        if mode == 'linear':
+            alpha = float(getattr(self.args, 'loss_weight_alpha', 0.0))
+            weights = 1.0 + alpha * difficulty
+        elif mode == 'threshold':
+            thr = float(getattr(self.args, 'loss_weight_threshold', 0.5))
+            hi = float(getattr(self.args, 'loss_weight_high', 1.5))
+            lo = float(getattr(self.args, 'loss_weight_low', 1.0))
+            weights = torch.where(difficulty >= thr, torch.full_like(difficulty, hi), torch.full_like(difficulty, lo))
+        else:
+            raise ValueError(f"Unsupported loss_weighting_mode '{mode}'.")
+
+        weighted = per_sample * weights
+        return weighted.mean()
+
     def vali(self, data, loader, criterion, mode='valid'):
         total_loss = []
         self.model.eval()
@@ -353,7 +392,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 f_dim = -1 if self.args.features == 'MS' else 0
                 outputs = outputs[:, -self.args.pred_len:, f_dim:]
                 batch_y = batch_y[:, -self.args.pred_len:, f_dim:].to(self.device)
-                loss = criterion(outputs, batch_y)
+                loss = self._compute_train_loss(outputs, batch_y, index)
                 # Add auxiliary rerank loss if provided
                 if isinstance(aux_loss, torch.Tensor):
                     loss = loss + aux_loss
