@@ -1,0 +1,72 @@
+{
+  "dataset": "etth1",
+  "total_aligned_samples": 2785,
+  "baseline_results_dir": "logs/long_term_forecast_patchtst_etth1_192_96_PatchTST_ETTh1_baseline_patchtst_etth1_ftM_sl192_ll96_pl96_0/results",
+  "retrieval_results_dir": "logs/long_term_forecast_concatretrievalra_patchtst_etth1_192_96_v13_soft96_nf_lr8e5_ConcatRetrievalRA_ETTh1_tune_v13_softgate_h96_nofuture_lr8e5_cos40_ftM_sl192_ll96_pl96_0/results",
+  "difficulty_file": "logs/difficulty/etth1_phaseformer_192_96/etth1_test_error_difficulty.npy",
+  "overall": {
+    "backbone_mae": 0.43433310650623463,
+    "retrieval_mae": 0.4342090695079824,
+    "mae_improvement_pct": 0.0285580344657591,
+    "backbone_mse": 0.4189681399606931,
+    "retrieval_mse": 0.41835946247543426,
+    "mse_improvement_pct": 0.14528013641226756
+  },
+  "topk_percent_results": [
+    {
+      "top_percent": 10,
+      "num_samples": 278,
+      "difficulty_threshold_min": 0.33608928322792053,
+      "backbone_mae": 0.5411133061853244,
+      "retrieval_mae": 0.5459987055912292,
+      "mae_improvement_pct": -0.9028422236269377,
+      "backbone_mse": 0.6502264270679556,
+      "retrieval_mse": 0.6609703746738194,
+      "mse_improvement_pct": -1.6523394249463297
+    },
+    {
+      "top_percent": 20,
+      "num_samples": 557,
+      "difficulty_threshold_min": 0.30388447642326355,
+      "backbone_mae": 0.516291376825295,
+      "retrieval_mae": 0.5234699061999843,
+      "mae_improvement_pct": -1.3904027254591214,
+      "backbone_mse": 0.5824157786112499,
+      "retrieval_mse": 0.5916739651662443,
+      "mse_improvement_pct": -1.5896180864244702
+    },
+    {
+      "top_percent": 30,
+      "num_samples": 835,
+      "difficulty_threshold_min": 0.2856549918651581,
+      "backbone_mae": 0.5032579970217037,
+      "retrieval_mae": 0.5092602971785083,
+      "mae_improvement_pct": -1.1926884803274627,
+      "backbone_mse": 0.5547361899814206,
+      "retrieval_mse": 0.5641150710646977,
+      "mse_improvement_pct": -1.6906921258537746
+    },
+    {
+      "top_percent": 40,
+      "num_samples": 1114,
+      "difficulty_threshold_min": 0.27226555347442627,
+      "backbone_mae": 0.4888488567121581,
+      "retrieval_mae": 0.49537017976253206,
+      "mae_improvement_pct": -1.3340162221579681,
+      "backbone_mse": 0.5269905206491532,
+      "retrieval_mse": 0.5401377805125778,
+      "mse_improvement_pct": -2.4947810915516326
+    },
+    {
+      "top_percent": 50,
+      "num_samples": 1392,
+      "difficulty_threshold_min": 0.2609840929508209,
+      "backbone_mae": 0.47808939182124605,
+      "retrieval_mae": 0.4842857548260483,
+      "mae_improvement_pct": -1.296067871574742,
+      "backbone_mse": 0.5054594613076455,
+      "retrieval_mse": 0.5190141141393233,
+      "mse_improvement_pct": -2.681649839259376
+    }
+  ]
+}
