@@ -1,0 +1,89 @@
+# settings_for_comparable_improvement_on_hard_samples/etth1_phaseformer.yaml
+# 目的：记录本轮 ETTh1 可复现实验设置（v18 最优方案）。
+# 命名说明：etth1_phaseformer 表示难度标签来源于 phaseformer difficulty 文件；
+#           本文件中的最优模型主体为 ConcatRetrievalRA + PatchTST。
+
+experiment_id: v18_soft64_nf_lr1e4_cos30_hardw_linear_a0p1_warm5
+status: best_in_v1_to_v18
+
+reproducibility:
+  code_commits:
+    - eee1588   # round2(warmup) 代码与配置
+    - dc157e6   # 全模型全数据集 top10-50 汇总表更新（含 etth1 patchtst v18）
+  python: python3
+  workspace_root: /home/wangjing/RAFLib
+
+core_model_setting:
+  model: ConcatRetrievalRA
+  backbone_model_class: PatchTST
+  concat_scheme: no_future
+  difficulty_mode: difficulty-soft-gate
+  soft_gate_hidden_dim: 64
+  concat_norm_mode: none
+
+training_setting:
+  train_epochs: 30
+  learning_rate: 1.0e-4
+  lradj: cosine
+  loss: MSE
+  batch_size: 32
+  seed: 2026
+
+loss_weighting_setting:
+  loss_weighting_mode: linear
+  loss_weight_alpha: 0.1
+  loss_weight_warmup_epochs: 5
+  # warmup 期间等价于 none，不启用加权；warmup 后启用线性加权
+
+retrieval_signature_locked:
+  kb_stride: 4
+  topk: 1
+  embedding_model:
+    type: tail_focus
+    keep_steps: 32
+  retriever_impl: faiss_v2
+  normalize_embeddings: false
+  note: 保持与 v10 同签名，复用缓存，不重建 Top-K 预计算
+
+data_and_difficulty:
+  dataset: ETTh1
+  root_path: ./data/ETT/
+  data_path: ETTh1.csv
+  features: M
+  target: OT
+  freq: h
+  difficulty_results_dir: ./logs/difficulty/etth1_phaseformer_192_96
+  difficulty_file: logs/difficulty/etth1_phaseformer_192_96/etth1_test_error_difficulty.npy
+
+run_config_file:
+  path: configs/etth1_patchtst_tuning/v18_soft64_nf_lr1e4_cos30_hardw_linear_a0.1_warm5.yaml
+
+run_command:
+  - python3 run.py --config configs/etth1_patchtst_tuning/v18_soft64_nf_lr1e4_cos30_hardw_linear_a0.1_warm5.yaml
+
+hard_sample_analysis_command:
+  - >-
+    python3 tools/hard_sample_topk_percent_analysis.py
+    --dataset etth1
+    --baseline-results logs/long_term_forecast_patchtst_etth1_192_96_PatchTST_ETTh1_baseline_patchtst_etth1_ftM_sl192_ll96_pl96_0/results
+    --retrieval-results logs/long_term_forecast_concatretrievalra_patchtst_etth1_192_96_v18_soft64_nf_lr1e4_cos30_hardw_linear_a0p1_warm5_ConcatRetrievalRA_ETTh1_tune_v18_soft64_nf_lr1e4_cos30_hardw_linear_a0p1_warm5_ftM_sl192_ll96_pl96_0/results
+    --difficulty-file logs/difficulty/etth1_phaseformer_192_96/etth1_test_error_difficulty.npy
+    --output logs/hard_sample_analysis/etth1_topk_percent_analysis_patchtst_v18_best.json
+    --percents 10 20 30 40 50
+
+expected_outputs:
+  train_test_results_dir: logs/long_term_forecast_concatretrievalra_patchtst_etth1_192_96_v18_soft64_nf_lr1e4_cos30_hardw_linear_a0p1_warm5_ConcatRetrievalRA_ETTh1_tune_v18_soft64_nf_lr1e4_cos30_hardw_linear_a0p1_warm5_ftM_sl192_ll96_pl96_0/results
+  topk_json: logs/hard_sample_analysis/etth1_topk_percent_analysis_patchtst_v18_best.json
+  integrated_summary_md: logs/hard_sample_analysis/all_datasets_all_models_top10_50_summary_with_phaseformer.md
+  integrated_summary_csv: logs/hard_sample_analysis/all_datasets_all_models_top10_50_long.csv
+
+key_result_snapshot:
+  overall_improvement_pct:
+    mae: 2.591607679955104
+    mse: 3.0436969363502904
+  top10_to_50_improvement_pct:
+    top10: { mae: -0.1612080800126632, mse: -3.9903532932280044 }
+    top20: { mae: 0.015683619964875658, mse: -2.6645675031866567 }
+    top30: { mae: 0.6600630753292077, mse: -1.160462817189764 }
+    top40: { mae: 0.7144645350583263, mse: -0.990780406252083 }
+    top50: { mae: 0.7579385149353672, mse: -0.9113048677957258 }
