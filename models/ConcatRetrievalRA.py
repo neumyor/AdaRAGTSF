@@ -736,17 +736,12 @@ class Model(nn.Module):
         pred_len = int(self.pred_len)
         nn_idx_clamped = self._gather_neighbor_indices(nn_store, index, C)
 
-        # For each channel, concatenate segments per requested scheme
-        x_concat = torch.zeros((B, self.concat_total_len, C), dtype=torch.float32, device=device)
-        neighbor_hist_raw: Optional[torch.Tensor] = None
-        neighbor_fut_raw: Optional[torch.Tensor] = None
-        if return_neighbors:
-            neighbor_hist_raw = torch.zeros(
-                (B, seq_len, C), dtype=torch.float32, device=device
-            )
-            neighbor_fut_raw = torch.zeros(
-                (B, pred_len, C), dtype=torch.float32, device=device
-            )
+        # For each channel, concatenate segments per requested scheme.
+        # NOTE: avoid in-place writes into a shared tensor (e.g., x_concat[:, :, c] = ...),
+        # which can break autograd for learnable gating branches (difficulty-soft-gate).
+        concat_channels: List[torch.Tensor] = []
+        neighbor_hist_channels: List[torch.Tensor] = []
+        neighbor_fut_channels: List[torch.Tensor] = []
 
         for c in range(C):
             # Neighbor indices for channel c: (B, K)
@@ -786,13 +781,13 @@ class Model(nn.Module):
             nbr_fut = nbr_fut * gate_vector
 
             concat_seq = self._build_concat_seq(nbr_hist, nbr_fut, cur_hist)
+            concat_channels.append(concat_seq.unsqueeze(-1))  # (B, concat_total_len, 1)
 
-            # Assign to x_concat
-            x_concat[:, :, c] = concat_seq
+            if return_neighbors:
+                neighbor_hist_channels.append(raw_hist.unsqueeze(-1))
+                neighbor_fut_channels.append(raw_fut.unsqueeze(-1))
 
-            if return_neighbors and neighbor_hist_raw is not None and neighbor_fut_raw is not None:
-                neighbor_hist_raw[:, :, c] = raw_hist
-                neighbor_fut_raw[:, :, c] = raw_fut
+        x_concat = torch.cat(concat_channels, dim=-1)  # (B, concat_total_len, C)
 
         y_hat = self._forward_backbone(x_concat)
 
@@ -801,7 +796,8 @@ class Model(nn.Module):
             y_hat = y_hat * local_std.unsqueeze(1) + local_mean.unsqueeze(1)
 
         if return_neighbors:
-            assert neighbor_hist_raw is not None and neighbor_fut_raw is not None
+            neighbor_hist_raw = torch.cat(neighbor_hist_channels, dim=-1)
+            neighbor_fut_raw = torch.cat(neighbor_fut_channels, dim=-1)
             return y_hat, neighbor_hist_raw, neighbor_fut_raw
 
         return y_hat
