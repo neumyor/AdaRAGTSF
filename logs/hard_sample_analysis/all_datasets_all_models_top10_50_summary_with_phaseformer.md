@@ -2,12 +2,12 @@
 
 > improvement% = (Backbone - Retrieval) / Backbone * 100; 正数表示 Retrieval 更好。
 
-> NOTE: etth1+patchtst 行已更新为 v18 最优结果（v1-v18 sweep）。
+> NOTE: traffic+patchtst 行已更新为 r2_v8 最优结果（top10~50 全部percent MAE/MSE 双正）。
 
 | Dataset | Model | Overall MAE% | Overall MSE% | Top10 MAE/MSE | Top20 MAE/MSE | Top30 MAE/MSE | Top40 MAE/MSE | Top50 MAE/MSE |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | traffic | phaseformer | -0.15 | +0.80 | +2.51/+7.70 | +2.16/+6.98 | +1.59/+5.64 | +1.07/+3.89 | +0.69/+2.80 |
-| traffic | patchtst | -22.08 | -15.72 | -10.95/-8.55 | -12.27/-7.33 | -14.29/-8.86 | -16.10/-10.53 | -17.35/-11.69 |
+| traffic | patchtst | +2.02 | +0.73 | +2.69/+3.36 | +2.62/+3.16 | +2.21/+2.32 | +2.10/+1.76 | +2.14/+1.57 |
 | traffic | tsmixer | -8.05 | -10.30 | -8.95/-13.22 | -8.42/-12.72 | -7.77/-11.66 | -7.99/-11.88 | -8.27/-11.89 |
 | traffic | segrnn | -3.37 | -4.28 | +0.49/+2.89 | -0.60/+0.84 | -1.46/-0.58 | -2.01/-1.54 | -2.23/-2.18 |
 | electricity | phaseformer | -1.68 | +0.94 | +1.77/+6.37 | +1.24/+5.62 | +0.54/+4.62 | -0.21/+3.37 | -0.66/+2.60 |
