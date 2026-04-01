@@ -910,6 +910,12 @@ def build_arg_parser(add_help=True):
         help="Low weight when difficulty < threshold (threshold mode)",
     )
     parser.add_argument(
+        "--loss_weight_warmup_epochs",
+        type=int,
+        default=0,
+        help="Disable difficulty-aware loss weighting for first N epochs (0 to disable)",
+    )
+    parser.add_argument(
         "--lradj", type=str, default="none", help="adjust learning rate"
     )
     parser.add_argument(

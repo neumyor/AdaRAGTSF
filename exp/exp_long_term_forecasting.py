@@ -235,9 +235,12 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 return values.to(device=self.device, dtype=torch.float32)
         return torch.zeros(index.shape[0], device=self.device, dtype=torch.float32)
 
-    def _compute_train_loss(self, outputs: torch.Tensor, batch_y: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    def _compute_train_loss(self, outputs: torch.Tensor, batch_y: torch.Tensor, index: torch.Tensor, epoch: int | None = None) -> torch.Tensor:
         loss_name = str(getattr(self.args, 'loss', 'MSE')).strip().upper()
         mode = str(getattr(self.args, 'loss_weighting_mode', 'none') or 'none').strip().lower()
+        warmup_epochs = int(getattr(self.args, 'loss_weight_warmup_epochs', 0) or 0)
+        if epoch is not None and epoch < warmup_epochs:
+            mode = 'none'
         if mode == 'none':
             if loss_name in {'MAE', 'L1'}:
                 return torch.mean(torch.abs(outputs - batch_y))
@@ -392,7 +395,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 f_dim = -1 if self.args.features == 'MS' else 0
                 outputs = outputs[:, -self.args.pred_len:, f_dim:]
                 batch_y = batch_y[:, -self.args.pred_len:, f_dim:].to(self.device)
-                loss = self._compute_train_loss(outputs, batch_y, index)
+                loss = self._compute_train_loss(outputs, batch_y, index, epoch=epoch)
                 # Add auxiliary rerank loss if provided
                 if isinstance(aux_loss, torch.Tensor):
                     loss = loss + aux_loss
