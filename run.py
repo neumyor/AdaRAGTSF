@@ -860,6 +860,12 @@ def build_arg_parser(add_help=True):
         help="Max batch size per encode pass to limit peak memory",
     )
     parser.add_argument(
+        "--retrieval_query_batch_size",
+        type=int,
+        default=32,
+        help="Batch size for retrieval neighbor precomputation queries",
+    )
+    parser.add_argument(
         "--retrieval_cache_dir",
         type=str,
         default="./cache/retrieval",

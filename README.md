@@ -340,6 +340,7 @@ retrieval:
   retrieval_cache_payload: minimal
   kb_stride: 4
   max_encode_batch: 2048
+  retrieval_query_batch_size: 32
   normalize_embeddings: false
 ```
 
@@ -374,6 +375,9 @@ model:
     retrieval_backend_params:
       uri: ./cache/lancedb
       strict_timestamp_filter: true
+      batch_search: exact
+      defer_table_writes: true
+    retrieval_query_batch_size: 1024
 ```
 
 一次合成数据回测中，`minimal` cache 相比 `analysis` cache 从 2.866MB 降到

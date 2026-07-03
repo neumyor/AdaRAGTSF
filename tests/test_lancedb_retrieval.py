@@ -64,6 +64,55 @@ def test_lancedb_retrieval_enforces_query_timestamp_filter() -> None:
         shutil.rmtree(root)
 
 
+def test_lancedb_batch_retrieval_matches_single_query_semantics() -> None:
+    root = tempfile.mkdtemp(prefix="raflib_lancedb_batch_test_")
+    try:
+        retriever = LanceDBRetrieval(
+            {
+                "uri": root,
+                "table_name": "batch_backend",
+                "strict_timestamp_filter": True,
+                "batch_search": "exact",
+            }
+        )
+        retriever.begin_index(dim=2, metric="l2", params={})
+        retriever.add(
+            np.asarray(
+                [
+                    [0.0, 0.0],
+                    [1.0, 0.0],
+                    [2.0, 0.0],
+                    [3.0, 0.0],
+                    [4.0, 0.0],
+                ],
+                dtype=np.float32,
+            ),
+            [{"timestamp": i} for i in range(5)],
+        )
+
+        queries = np.asarray([[3.0, 0.0], [4.0, 0.0]], dtype=np.float32)
+        filters = [{"query_timestamp": 2}, {"query_timestamp": 4, "exclude_indices": [3]}]
+
+        assert retriever.table is None
+        batch_rows = retriever.retrieve_batch(queries, top_k=3, filters_list=filters)
+        assert retriever.table is not None
+        single_rows = [
+            retriever.retrieve(queries[i], top_k=3, filters=filters[i])
+            for i in range(queries.shape[0])
+        ]
+
+        assert [[row["idx"] for row in rows] for rows in batch_rows] == [
+            [row["idx"] for row in rows] for rows in single_rows
+        ]
+        assert all(
+            row["meta"]["timestamp"] < filters[i]["query_timestamp"]
+            for i, rows in enumerate(batch_rows)
+            for row in rows
+        )
+    finally:
+        shutil.rmtree(root)
+
+
 def test_causal_builder_uses_real_lancedb_backend_and_reloads_cache() -> None:
     assert "lancedb" in available_vector_backends()
 

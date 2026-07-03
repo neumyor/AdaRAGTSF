@@ -401,6 +401,11 @@ class CausalRetrievalBuilder:
         self.normalize_eps = float(self.config.get("normalize_eps", 1e-6))
         self.retrieval_target = str(self.config.get("retrieval_target", "values"))
         self.max_encode_batch = int(self.config.get("max_encode_batch", 2048))
+        default_query_batch = 1024 if self.retrieval_backend == "lancedb" else 32
+        self.retrieval_query_batch_size = max(
+            1,
+            int(self.config.get("retrieval_query_batch_size", default_query_batch)),
+        )
         self.device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
 
         self.cache_dir = str(self.config.get("cache_dir", "./cache/retrieval"))
@@ -621,13 +626,13 @@ class CausalRetrievalBuilder:
         q_test = te_vals if self.retrieval_target == "values" else te_futs
 
         self.retrieval_dict["train"] = qp.precompute(
-            "train", q_train, tr_ts, self.retrieval_target, batch_queries=32
+            "train", q_train, tr_ts, self.retrieval_target, batch_queries=self.retrieval_query_batch_size
         )
         self.retrieval_dict["valid"] = qp.precompute(
-            "valid", q_valid, va_ts, self.retrieval_target, batch_queries=32
+            "valid", q_valid, va_ts, self.retrieval_target, batch_queries=self.retrieval_query_batch_size
         )
         self.retrieval_dict["test"] = qp.precompute(
-            "test", q_test, te_ts, self.retrieval_target, batch_queries=32
+            "test", q_test, te_ts, self.retrieval_target, batch_queries=self.retrieval_query_batch_size
         )
 
         self._save_cache()

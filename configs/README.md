@@ -63,6 +63,13 @@ The causal builder is backend-open. Current supported `retrieval_backend` values
 - `faiss`
 - `lancedb`
 
+Backend-specific options go under `retrieval_backend_params`. LanceDB supports
+`batch_search: exact` for fast offline cache generation and `batch_search:
+lancedb` for per-query LanceDB search semantics. The single-query LanceDB path
+uses a real `timestamp < query_timestamp` predicate.
+For LanceDB offline cache builds, prefer `defer_table_writes: true` and a larger
+top-level `retrieval_query_batch_size` such as 1024 when memory allows.
+
 This keeps the combinatorics explicit: the same retrieval augmentation method can
 wrap different backbones, and the same backbone can be evaluated with or without
 retrieval augmentation.

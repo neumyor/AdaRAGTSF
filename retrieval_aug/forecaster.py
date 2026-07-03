@@ -245,6 +245,11 @@ class Model(nn.Module):
         self.embedding_model_config = embedding_cfg
         self._retrieval_encoder_tag = self._embedding_model_tag(self.embedding_model_config)
         self.retrieval_backend = str(getattr(configs, "retrieval_backend", "faiss") or "faiss").lower()
+        default_query_batch = 1024 if self.retrieval_backend == "lancedb" else 32
+        self.retrieval_query_batch_size = max(
+            1,
+            int(getattr(configs, "retrieval_query_batch_size", default_query_batch)),
+        )
         raw_backend_params = getattr(configs, "retrieval_backend_params", None)
         if raw_backend_params is None:
             self.retrieval_backend_params: Dict[str, Any] = {}
@@ -599,6 +604,7 @@ class Model(nn.Module):
             "normalize_embeddings": bool(self.normalize_embeddings),
             "normalize_eps": float(self.normalize_eps),
             "max_encode_batch": int(self.max_encode_batch),
+            "retrieval_query_batch_size": int(self.retrieval_query_batch_size),
             "cache_dir": self._cache_dir,
             "cache_payload": str(getattr(self, "retrieval_cache_payload", "minimal")),
             "embedding_model": self._build_embedding_model_config(),

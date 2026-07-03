@@ -43,6 +43,11 @@ builder owns timestamp causality, cache layout, and split precomputation. The
 vector search implementation is selected by `retrieval_backend`; current
 backends include `faiss` and `lancedb`.
 
+`lancedb` keeps a real LanceDB table for the corpus. Its single-query path uses
+LanceDB `where` filtering, while its default offline batch path uses exact
+vectorized scoring over that corpus for speed. Both paths must satisfy the same
+causal filtering contract.
+
 The causal invariant is:
 
 ```text
