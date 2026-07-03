@@ -342,6 +342,8 @@ retrieval:
   max_encode_batch: 2048
   retrieval_query_batch_size: 32
   normalize_embeddings: false
+  precompute_engine: auto
+  tensor_exact_channel_batch_size: 16
 ```
 
 `retrieval_cache_payload` 控制落盘内容：
@@ -362,6 +364,20 @@ retrieval:
 缓存组织和 split 预计算；具体向量检索由 `retrieval_backend` 选择。当前默认
 backend 是 `faiss`，它通过时间戳后过滤保证检索邻居满足
 `corpus_timestamp < query_timestamp`。
+
+`precompute_engine` 控制离线邻居缓存的生成方式：
+
+- `auto`：默认值。对于 flat L2 检索，使用张量化 exact Top-K 一次处理多个通道，
+  避免为每个通道分别发起小查询；这也是 Traffic 这类 862 通道数据集的推荐路径。
+- `backend`：强制逐通道调用所选 `retrieval_backend`，用于验证真实后端语义或
+  使用非 flat L2 索引。
+- `tensor_exact`：强制使用张量化 exact Top-K。
+
+`tensor_exact_channel_batch_size` 控制一次并行处理多少个通道。显存不足时调小；
+GPU/CPU 内存充足时可调大以减少 Python 调度开销。训练 forward 也会复用预计算
+邻居索引，并按 batch 一次性 gather 所有通道的邻居窗口，避免在 forward 中逐通道
+循环制造 CPU 与小张量瓶颈。
+
 ETTh1 上的真实后端基准见
 `reports/retrieval_backend_etth1_benchmark.md`；当前常规实验仍推荐使用
 `faiss`。

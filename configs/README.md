@@ -63,10 +63,22 @@ The causal builder is backend-open. Current supported `retrieval_backend` values
 - `faiss`
 - `lancedb`
 
-Backend-specific options go under `retrieval_backend_params`. LanceDB supports
-`batch_search: exact` for fast offline cache generation and `batch_search:
-lancedb` for per-query LanceDB search semantics. The single-query LanceDB path
-uses a real `timestamp < query_timestamp` predicate.
+Backend-specific options go under `retrieval_backend_params`. Offline neighbor
+cache generation is controlled separately by top-level retrieval settings:
+
+```yaml
+retrieval:
+  precompute_engine: auto  # auto | backend | tensor_exact
+  tensor_exact_channel_batch_size: 16
+```
+
+`auto` uses vectorized exact Top-K for flat L2 retrieval, which is the default
+path for high-channel datasets such as Traffic. Set `precompute_engine: backend`
+when an experiment must exercise the selected vector backend during cache
+generation. LanceDB supports `batch_search: exact` for fast offline cache
+generation and `batch_search: lancedb` for per-query LanceDB search semantics.
+The single-query LanceDB path uses a real `timestamp < query_timestamp`
+predicate.
 For LanceDB offline cache builds, prefer `defer_table_writes: true` and a larger
 top-level `retrieval_query_batch_size` such as 1024 when memory allows.
 

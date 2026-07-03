@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import os
 import importlib
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 from easydict import EasyDict
 
 import numpy as np
@@ -250,6 +250,8 @@ class Model(nn.Module):
             1,
             int(getattr(configs, "retrieval_query_batch_size", default_query_batch)),
         )
+        self.precompute_engine = str(getattr(configs, "precompute_engine", "auto") or "auto").lower()
+        self.tensor_exact_channel_batch_size = max(1, int(getattr(configs, "tensor_exact_channel_batch_size", 16)))
         raw_backend_params = getattr(configs, "retrieval_backend_params", None)
         if raw_backend_params is None:
             self.retrieval_backend_params: Dict[str, Any] = {}
@@ -352,6 +354,7 @@ class Model(nn.Module):
 
         self.global_mean: Optional[torch.Tensor] = None
         self.global_std: Optional[torch.Tensor] = None
+        self._runtime_tensor_cache: Dict[str, Any] = {}
         self._prepared = False
 
     def __init__(self, configs, individual: bool = False):
@@ -605,6 +608,8 @@ class Model(nn.Module):
             "normalize_eps": float(self.normalize_eps),
             "max_encode_batch": int(self.max_encode_batch),
             "retrieval_query_batch_size": int(self.retrieval_query_batch_size),
+            "precompute_engine": self.precompute_engine,
+            "tensor_exact_channel_batch_size": int(self.tensor_exact_channel_batch_size),
             "cache_dir": self._cache_dir,
             "cache_payload": str(getattr(self, "retrieval_cache_payload", "minimal")),
             "embedding_model": self._build_embedding_model_config(),
@@ -681,13 +686,50 @@ class Model(nn.Module):
         channels: int,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         idx_np = index.detach().cpu().numpy().astype(np.int64)
-        nn_idx_all = np.stack([nn_store[c, idx_np, :] for c in range(channels)], axis=0)
+        nn_idx_all = nn_store[:, idx_np, :]
         valid_mask = nn_idx_all >= 0
         safe_idx = np.where(valid_mask, nn_idx_all, 0)
         return (
-            torch.from_numpy(safe_idx.astype(np.int64)),
-            torch.from_numpy(valid_mask),
+            torch.from_numpy(safe_idx.astype(np.int64)).permute(1, 0, 2).contiguous(),
+            torch.from_numpy(valid_mask).permute(1, 0, 2).contiguous(),
         )
+
+    def _runtime_train_tensors(self, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor, torch.device]:
+        key = f"train_tensors:{device}"
+        cached = self._runtime_tensor_cache.get(key)
+        if cached is not None:
+            return cached
+
+        train_vals: torch.Tensor = self.kb_dict["train"]["values"]
+        train_fut: torch.Tensor = self.kb_dict["train"]["futures"]
+        target_device = device
+        try:
+            vals = train_vals.to(device=target_device, dtype=torch.float32, non_blocking=True)
+            futs = train_fut.to(device=target_device, dtype=torch.float32, non_blocking=True)
+            cached = (vals, futs, target_device)
+        except RuntimeError as exc:
+            if target_device.type != "cuda" or "out of memory" not in str(exc).lower():
+                raise
+            torch.cuda.empty_cache()
+            vals = train_vals.to(dtype=torch.float32)
+            futs = train_fut.to(dtype=torch.float32)
+            cached = (vals, futs, torch.device("cpu"))
+        self._runtime_tensor_cache[key] = cached
+        return cached
+
+    def _runtime_nn_indices(self, mode: str, device: torch.device) -> torch.Tensor:
+        key = f"nn:{mode}:{device}"
+        cached = self._runtime_tensor_cache.get(key)
+        if cached is not None:
+            return cached
+        nn_store = self.retrieval_dict.get(mode, {}).get("nn_time_idx", None)
+        if nn_store is None:
+            raise RuntimeError(
+                f"RetrievalAugmentedForecaster: retrieval_dict for split {mode} is missing"
+            )
+        tensor = torch.as_tensor(nn_store, dtype=torch.long, device=device)
+        self._runtime_tensor_cache[key] = tensor
+        return tensor
 
     def _normalize_concat_segments(
         self,
@@ -766,83 +808,54 @@ class Model(nn.Module):
 
         batch_difficulty = self._fetch_batch_difficulty(index, mode, device)
         gate = self._compute_difficulty_gate(batch_difficulty, B, device)
-        gate_vector = gate.view(B, 1)
-
-        nn_store = self.retrieval_dict.get(mode, {}).get("nn_time_idx", None)
-        if nn_store is None:
-            raise RuntimeError(
-                f"RetrievalAugmentedForecaster: retrieval_dict for split {mode} is missing"
-            )
-
-        # Access training corpus tensors (CPU tensors)
-        train_vals: torch.Tensor = self.kb_dict["train"][
-            "values"
-        ]  # (N_corpus, seq_len, C)
-        train_fut: torch.Tensor = self.kb_dict["train"][
-            "futures"
-        ]  # (N_corpus, pred_len, C)
 
         K = int(self.topk)  # 1
         pred_len = int(self.pred_len)
-        nn_idx_clamped, nn_valid_mask = self._gather_neighbor_indices(nn_store, index, C)
+        if K != 1:
+            raise NotImplementedError("Vectorized RetrievalAugmentedForecaster forecast currently expects topk=1")
 
-        # For each channel, concatenate segments per requested scheme.
-        # NOTE: avoid in-place writes into a shared tensor (e.g., x_concat[:, :, c] = ...),
-        # which can break autograd for learnable gating branches (difficulty-soft-gate).
-        concat_channels: List[torch.Tensor] = []
-        neighbor_hist_channels: List[torch.Tensor] = []
-        neighbor_fut_channels: List[torch.Tensor] = []
+        nn_tensor = self._runtime_nn_indices(mode, device)
+        batch_idx = index.to(device=device, dtype=torch.long)
+        nn_idx = nn_tensor[:, batch_idx, 0].transpose(0, 1).contiguous()  # (B, C)
+        valid = nn_idx >= 0
+        safe_idx = torch.where(valid, nn_idx, torch.zeros_like(nn_idx))
 
-        for c in range(C):
-            # Neighbor indices for channel c: (B, K)
-            nn_idx_c = nn_idx_clamped[c]  # (B, K)
-            valid_c = nn_valid_mask[c, :, 0].to(device=device)
+        train_vals, train_fut, train_device = self._runtime_train_tensors(device)
+        gather_idx = safe_idx.to(train_device)
+        channel_idx = torch.arange(C, device=train_device, dtype=torch.long).view(1, C).expand(B, C)
 
-            # Extract neighbor history: (B, K, seq_len, C) -> select channel c -> (B, K, seq_len)
-            nbr_hist_full = train_vals[nn_idx_c.view(-1), :, c].view(
-                B, K, seq_len
-            )  # (B, K, seq_len)
-            nbr_hist = nbr_hist_full[:, 0, :].to(device)  # (B, seq_len) since K=1
+        nbr_hist = train_vals[gather_idx, :, channel_idx].permute(0, 2, 1).contiguous()
+        nbr_fut = train_fut[gather_idx, :, channel_idx].permute(0, 2, 1).contiguous()
+        if train_device != device:
+            nbr_hist = nbr_hist.to(device=device, non_blocking=True)
+            nbr_fut = nbr_fut.to(device=device, non_blocking=True)
 
-            # Extract neighbor future: (B, K, pred_len, C) -> select channel c -> (B, K, pred_len)
-            nbr_fut_full = train_fut[nn_idx_c.view(-1), :, c].view(
-                B, K, pred_len
-            )  # (B, K, pred_len)
-            nbr_fut = nbr_fut_full[:, 0, :].to(device)  # (B, pred_len) since K=1
+        valid_broadcast = valid.to(device=device).unsqueeze(1)
+        nbr_hist = torch.where(valid_broadcast, nbr_hist, x_in)
+        nbr_fut = torch.where(valid_broadcast, nbr_fut, torch.zeros_like(nbr_fut))
 
-            # Timestamp-causal retrieval can legitimately return no neighbor for
-            # early train samples. Fall back to current history plus zero future
-            # context instead of indexing a non-causal placeholder.
-            cur_hist = x_in[:, :, c]  # (B, seq_len)
-            nbr_hist = torch.where(valid_c.unsqueeze(1), nbr_hist, cur_hist)
-            nbr_fut = torch.where(valid_c.unsqueeze(1), nbr_fut, torch.zeros_like(nbr_fut))
+        raw_hist = nbr_hist.clone() if return_neighbors else None
+        raw_fut = nbr_fut.clone() if return_neighbors else None
 
-            if return_neighbors:
-                raw_hist = nbr_hist.clone()
-                raw_fut = nbr_fut.clone()
+        if self.concat_norm_mode == "local_revin":
+            assert local_mean is not None and local_std is not None
+            mean = local_mean.unsqueeze(1)
+            std = local_std.unsqueeze(1)
+            nbr_hist = (nbr_hist - mean) / std
+            nbr_fut = (nbr_fut - mean) / std
+            cur_hist = (x_in - mean) / std
+        elif self.concat_norm_mode == "global_revin":
+            assert local_mean is not None and local_std is not None
+            assert global_mean is not None and global_std is not None
+            nbr_hist = (nbr_hist - global_mean.view(1, 1, C)) / global_std.view(1, 1, C)
+            nbr_fut = (nbr_fut - global_mean.view(1, 1, C)) / global_std.view(1, 1, C)
+            cur_hist = (x_in - local_mean.unsqueeze(1)) / local_std.unsqueeze(1)
+        else:
+            cur_hist = x_in
 
-            nbr_hist, nbr_fut, cur_hist = self._normalize_concat_segments(
-                nbr_hist,
-                nbr_fut,
-                cur_hist,
-                c,
-                local_mean,
-                local_std,
-                global_mean,
-                global_std,
-            )
-
-            nbr_hist = nbr_hist * gate_vector
-            nbr_fut = nbr_fut * gate_vector
-
-            concat_seq = self._build_concat_seq(nbr_hist, nbr_fut, cur_hist)
-            concat_channels.append(concat_seq.unsqueeze(-1))  # (B, concat_total_len, 1)
-
-            if return_neighbors:
-                neighbor_hist_channels.append(raw_hist.unsqueeze(-1))
-                neighbor_fut_channels.append(raw_fut.unsqueeze(-1))
-
-        x_concat = torch.cat(concat_channels, dim=-1)  # (B, concat_total_len, C)
+        nbr_hist = nbr_hist * gate
+        nbr_fut = nbr_fut * gate
+        x_concat = self._build_concat_seq(nbr_hist, nbr_fut, cur_hist)
 
         y_hat = self._forward_backbone(x_concat)
 
@@ -851,9 +864,8 @@ class Model(nn.Module):
             y_hat = y_hat * local_std.unsqueeze(1) + local_mean.unsqueeze(1)
 
         if return_neighbors:
-            neighbor_hist_raw = torch.cat(neighbor_hist_channels, dim=-1)
-            neighbor_fut_raw = torch.cat(neighbor_fut_channels, dim=-1)
-            return y_hat, neighbor_hist_raw, neighbor_fut_raw
+            assert raw_hist is not None and raw_fut is not None
+            return y_hat, raw_hist, raw_fut
 
         return y_hat
 

@@ -193,6 +193,111 @@ class _QueryPrecomputer:
         return {"nn_time_idx": nn_idx}
 
 
+class _TensorExactPrecomputer:
+    def __init__(
+        self,
+        channels: int,
+        hidden_dim: int,
+        topk: int,
+        model: Any,
+        corpus_embeddings: torch.Tensor,
+        corpus_timestamps: List[int],
+        normalize_embeddings: bool,
+        normalize_eps: float,
+        device: torch.device,
+        channel_batch_size: int,
+    ) -> None:
+        self.channels = int(channels)
+        self.hidden_dim = int(hidden_dim)
+        self.topk = int(topk)
+        self.model = model
+        self.normalize_embeddings = bool(normalize_embeddings)
+        self.normalize_eps = float(normalize_eps)
+        self.device = device
+        self.channel_batch_size = max(1, int(channel_batch_size))
+        self.corpus_embeddings = corpus_embeddings.to(device=device, dtype=torch.float32, non_blocking=True)
+        self.corpus_timestamps = torch.as_tensor(corpus_timestamps, dtype=torch.long, device=device)
+        self.corpus_norm2 = torch.sum(self.corpus_embeddings * self.corpus_embeddings, dim=-1)
+
+    def _normalize(self, x: torch.Tensor) -> torch.Tensor:
+        mu = x.mean(dim=-1, keepdim=True)
+        sd = x.std(dim=-1, keepdim=True).clamp_min(self.normalize_eps)
+        return (x - mu) / sd
+
+    def _encode(self, query_tensor: torch.Tensor) -> torch.Tensor:
+        x_q = query_tensor.to(self.device, non_blocking=True).permute(0, 2, 1).contiguous()
+        q_out = self.model.encode(x_q)
+        if not isinstance(q_out, torch.Tensor):
+            q_out = torch.as_tensor(q_out, dtype=torch.float32, device=self.device)
+        q = q_out.to(device=self.device, dtype=torch.float32)
+        if q.ndim != 3:
+            raise RuntimeError(f"model.encode (queries) must return 3D (B, C, H), got ndim={q.ndim}")
+        if q.shape[1] != self.channels:
+            raise RuntimeError(f"model.encode (queries) channel mismatch: expected {self.channels}, got {q.shape[1]}")
+        if q.shape[2] != self.hidden_dim:
+            raise RuntimeError(f"model.encode (queries) hidden dim mismatch: expected {self.hidden_dim}, got {q.shape[2]}")
+        if self.normalize_embeddings:
+            q = self._normalize(q)
+        return q
+
+    def _eligible_mask(
+        self,
+        query_timestamps: List[int],
+        s: int,
+        e: int,
+        retrieval_target: str,
+    ) -> torch.Tensor:
+        if retrieval_target != "values":
+            return torch.ones((e - s, self.corpus_embeddings.shape[0]), dtype=torch.bool, device=self.device)
+        q_ts = torch.as_tensor(query_timestamps[s:e], dtype=torch.long, device=self.device)
+        return self.corpus_timestamps.unsqueeze(0) < q_ts.unsqueeze(1)
+
+    @torch.no_grad()
+    def precompute(
+        self,
+        split: str,
+        query_tensor: torch.Tensor,
+        query_timestamps: List[int],
+        retrieval_target: str,
+        batch_queries: Optional[int] = None,
+    ) -> Dict[str, np.ndarray]:
+        c = int(self.channels)
+        k = int(self.topk)
+        n = int(query_tensor.shape[0])
+        nn_idx = np.full((c, n, k), -1, dtype=np.int32)
+        bq = int(batch_queries) if batch_queries is not None else min(256, max(1, n))
+        corpus_count = int(self.corpus_embeddings.shape[0])
+        if corpus_count == 0:
+            return {"nn_time_idx": nn_idx}
+
+        for s in tqdm(range(0, n, bq), desc=f"CausalRetrievalBuilder: tensor exact Top-K in {split}, batch_queries={bq}"):
+            e = min(n, s + bq)
+            q = self._encode(query_tensor[s:e, :, :])
+            eligible = self._eligible_mask(query_timestamps, s, e, retrieval_target)
+            if not bool(torch.any(eligible).item()):
+                continue
+
+            for cs in range(0, c, self.channel_batch_size):
+                ce = min(c, cs + self.channel_batch_size)
+                q_sub = q[:, cs:ce, :]
+                corpus_sub = self.corpus_embeddings[:, cs:ce, :]
+                q_norm2 = torch.sum(q_sub * q_sub, dim=-1).permute(1, 0).unsqueeze(-1)
+                c_norm2 = self.corpus_norm2[:, cs:ce].permute(1, 0).unsqueeze(1)
+                dot = torch.einsum("bch,nch->cbn", q_sub, corpus_sub)
+                dist = (q_norm2 + c_norm2 - 2.0 * dot).clamp_min_(0.0)
+                dist = dist.masked_fill(~eligible.unsqueeze(0), float("inf"))
+                take_k = min(k, corpus_count)
+                vals, idx = torch.topk(dist, k=take_k, dim=-1, largest=False)
+                valid = torch.isfinite(vals)
+                idx = torch.where(valid, idx, torch.full_like(idx, -1))
+                if take_k < k:
+                    pad = torch.full((ce - cs, e - s, k - take_k), -1, dtype=idx.dtype, device=idx.device)
+                    idx = torch.cat([idx, pad], dim=-1)
+                nn_idx[cs:ce, s:e, :] = idx.detach().cpu().numpy().astype(np.int32, copy=False)
+
+        return {"nn_time_idx": nn_idx}
+
+
 class _NeighborInspector:
     def __init__(self) -> None:
         self._raw_split_data: Dict[str, Dict[str, Any]] = {}
@@ -406,6 +511,10 @@ class CausalRetrievalBuilder:
             1,
             int(self.config.get("retrieval_query_batch_size", default_query_batch)),
         )
+        self.precompute_engine = str(self.config.get("precompute_engine", "auto") or "auto").lower()
+        if self.precompute_engine not in {"auto", "backend", "tensor_exact"}:
+            raise ValueError("precompute_engine must be one of ['auto', 'backend', 'tensor_exact']")
+        self.tensor_exact_channel_batch_size = max(1, int(self.config.get("tensor_exact_channel_batch_size", 16)))
         self.device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
 
         self.cache_dir = str(self.config.get("cache_dir", "./cache/retrieval"))
@@ -559,14 +668,6 @@ class CausalRetrievalBuilder:
         inspector.record_split("valid", va_vals, va_futs, va_tfs, va_pairs, va_ts)
         inspector.record_split("test", te_vals, te_futs, te_tfs, te_pairs, te_ts)
 
-        self.retrievers = []
-        retriever_cls = _VECTOR_BACKENDS[self.retrieval_backend]
-        for _ in range(self.channels):
-            retr = retriever_cls(params=self.retrieval_backend_params)
-            retr.metric = "l2"
-            retr.begin_index(dim=self.hidden_dim, metric="l2", params=self.retrieval_backend_params)
-            self.retrievers.append(retr)
-
         target_device = self.device if self.device is not None else getattr(self.model, "device", torch.device("cpu"))
         try:
             self.model = self.model.to(target_device)
@@ -576,6 +677,22 @@ class CausalRetrievalBuilder:
         corpus_tensor = tr_corpus_vals if self.retrieval_target == "values" else tr_corpus_futs
         n_corpus = int(corpus_tensor.shape[0])
         chunk = min(self.max_encode_batch, 64)
+        use_tensor_exact = self.precompute_engine == "tensor_exact" or (
+            self.precompute_engine == "auto"
+            and str(self.retrieval_backend_params.get("index", "flat")).lower() == "flat"
+            and str(self.retrieval_backend_params.get("metric", "l2")).lower() in {"l2", ""}
+        )
+
+        self.retrievers = []
+        retriever_cls = _VECTOR_BACKENDS[self.retrieval_backend]
+        if not use_tensor_exact:
+            for _ in range(self.channels):
+                retr = retriever_cls(params=self.retrieval_backend_params)
+                retr.metric = "l2"
+                retr.begin_index(dim=self.hidden_dim, metric="l2", params=self.retrieval_backend_params)
+                self.retrievers.append(retr)
+
+        corpus_embedding_chunks: List[torch.Tensor] = []
 
         with torch.no_grad():
             for s in tqdm(range(0, n_corpus, chunk), desc=f"CausalRetrievalBuilder: building vector indices, chunk={chunk}"):
@@ -605,20 +722,40 @@ class CausalRetrievalBuilder:
                 if self.normalize_embeddings:
                     h_chunk = self._zscore_np(h_chunk, axis=2, eps=self.normalize_eps)
 
-                meta_chunk = [{"timestamp": int(ts)} for ts in tr_corpus_ts[s:e]]
-                for ch in range(self.channels):
-                    self.retrievers[ch].add(h_chunk[:, ch, :], meta=meta_chunk)
+                if use_tensor_exact:
+                    corpus_embedding_chunks.append(torch.from_numpy(h_chunk.copy()))
+                else:
+                    meta_chunk = [{"timestamp": int(ts)} for ts in tr_corpus_ts[s:e]]
+                    for ch in range(self.channels):
+                        self.retrievers[ch].add(h_chunk[:, ch, :], meta=meta_chunk)
 
-        qp = _QueryPrecomputer(
-            channels=self.channels,
-            hidden_dim=self.hidden_dim,
-            topk=self.topk,
-            model=self.model,
-            retrievers=self.retrievers,
-            normalize_embeddings=self.normalize_embeddings,
-            normalize_eps=self.normalize_eps,
-            device=self.device,
-        )
+        if use_tensor_exact:
+            corpus_embeddings = torch.cat(corpus_embedding_chunks, dim=0) if corpus_embedding_chunks else torch.empty(
+                (0, self.channels, self.hidden_dim), dtype=torch.float32
+            )
+            qp = _TensorExactPrecomputer(
+                channels=self.channels,
+                hidden_dim=self.hidden_dim,
+                topk=self.topk,
+                model=self.model,
+                corpus_embeddings=corpus_embeddings,
+                corpus_timestamps=tr_corpus_ts,
+                normalize_embeddings=self.normalize_embeddings,
+                normalize_eps=self.normalize_eps,
+                device=self.device,
+                channel_batch_size=self.tensor_exact_channel_batch_size,
+            )
+        else:
+            qp = _QueryPrecomputer(
+                channels=self.channels,
+                hidden_dim=self.hidden_dim,
+                topk=self.topk,
+                model=self.model,
+                retrievers=self.retrievers,
+                normalize_embeddings=self.normalize_embeddings,
+                normalize_eps=self.normalize_eps,
+                device=self.device,
+            )
 
         self.retrieval_dict = {}
         q_train = tr_vals if self.retrieval_target == "values" else tr_futs

@@ -866,6 +866,19 @@ def build_arg_parser(add_help=True):
         help="Batch size for retrieval neighbor precomputation queries",
     )
     parser.add_argument(
+        "--precompute_engine",
+        type=str,
+        default="auto",
+        choices=["auto", "backend", "tensor_exact"],
+        help="Retrieval precompute engine. auto uses tensor_exact for flat L2 multi-channel retrieval.",
+    )
+    parser.add_argument(
+        "--tensor_exact_channel_batch_size",
+        type=int,
+        default=16,
+        help="Channel chunk size for tensor_exact retrieval precomputation",
+    )
+    parser.add_argument(
         "--retrieval_cache_dir",
         type=str,
         default="./cache/retrieval",
