@@ -88,9 +88,8 @@ model:
     fusion_layout: in_context
     concat_norm_mode: none
     hidden_dim: 128
-    retriever_impl: faiss_v4
-    retrieval_builder_impl: timestamp_causal
-    retriever_index_params:
+    retrieval_backend: faiss_v4
+    retrieval_backend_params:
       index: flat
       strict_history_only: false
       strict_timestamp_filter: true

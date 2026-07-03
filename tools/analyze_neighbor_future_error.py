@@ -17,7 +17,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 print(PROJECT_ROOT)
 
-from retrieval.retrieval_builder_v3 import RetrievalBuilder
+from retrieval.causal_retrieval_builder import CausalRetrievalBuilder
 from tools.data_io_utils import load_prediction_bundle
 from tools.difficulty_utils import (
     align_records_with_channel_difficulty,
@@ -47,7 +47,7 @@ DEFAULT_NOTEBOOK_ARGS: Dict[str, Any] = {
 
 
 def build_weather_args(batch_size: int, num_workers: int) -> Dict[str, Any]:
-    """Reuse weather data args to match RetrievalBuilder expectations."""
+    """Reuse weather data args to match CausalRetrievalBuilder expectations."""
 
     return {
         "data": "custom",
@@ -190,7 +190,7 @@ def build_builder_config(signature: str,
                          kb_stride: int,
                          data_args: Dict[str, Any],
                          embedding_model_cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """Translate run parameters into RetrievalBuilder kwargs."""
+    """Translate run parameters into CausalRetrievalBuilder kwargs."""
 
     return {
         "seq_len": int(data_args["seq_len"]),
@@ -201,9 +201,9 @@ def build_builder_config(signature: str,
         "topk": int(topk),
         "kb_stride": int(kb_stride),
         "retrieval_target": "values",
-        "retriever_impl": "faiss_v4",
+        "retrieval_backend": "faiss_v4",
         "cache_payload": "analysis",
-        "retriever_index_params": {
+        "retrieval_backend_params": {
             "index": "flat",
             "strict_history_only": False,
             "strict_timestamp_filter": True,
@@ -230,7 +230,7 @@ def parse_subset_steps(raw: str) -> List[int]:
 
 
 def load_args_from_edict(config: Optional[Dict[str, Any]]) -> edict:
-    """Load RetrievalBuilder args from dict/EasyDict (shared with notebooks)."""
+    """Load CausalRetrievalBuilder args from dict/EasyDict (shared with notebooks)."""
 
     args_dict = dict(DEFAULT_NOTEBOOK_ARGS)
     if config is not None:
@@ -261,7 +261,7 @@ def load_args_from_edict(config: Optional[Dict[str, Any]]) -> edict:
 
 
 def get_retrieval_builder(config: Optional[Dict[str, Any]] = None):
-    """Spin up RetrievalBuilder and weather datasets using shared helpers."""
+    """Spin up CausalRetrievalBuilder and weather datasets using shared helpers."""
 
     args = load_args_from_edict(config)
     dataset_key = args.dataset
@@ -310,7 +310,7 @@ def get_retrieval_builder(config: Optional[Dict[str, Any]] = None):
     )
 
     print("Building retrieval caches (reuse if available)...")
-    builder = build_retrieval_builder(builder_config, model=None, version="timestamp_causal")
+    builder = build_retrieval_builder(builder_config, model=None)
     ensure_built(builder, (train_set, val_set, test_set))
 
     return builder, train_set, val_set, test_set
@@ -397,7 +397,7 @@ def load_model_predictions(result_dir: str, expected_len: int) -> Tuple[np.ndarr
     return preds.astype(np.float32), trues.astype(np.float32), indices.astype(np.int64)
 
 
-def compute_neighbor_future_errors(builder: RetrievalBuilder,
+def compute_neighbor_future_errors(builder: CausalRetrievalBuilder,
                                    test_dataset: Any,
                                    channel_indices: List[int],
                                    neighbor_k: int,
@@ -518,7 +518,7 @@ def plot_metric_vs_difficulty(metric_values: np.ndarray,
     return out_path
 
 
-def visualize_neighbor_improvement_examples(builder: RetrievalBuilder,
+def visualize_neighbor_improvement_examples(builder: CausalRetrievalBuilder,
                                             records: List[Dict[str, Any]],
                                             neighbor_k: int,
                                             output_dir: str,

@@ -24,7 +24,7 @@ print(PROJECT_ROOT)
 
 from data_provider.data_factory import data_provider
 from retrieval.embedding_model_factory import build_embedding_model
-from retrieval.retrieval_builder_v3 import RetrievalBuilder
+from retrieval.causal_retrieval_builder import CausalRetrievalBuilder
 
 SUPPORTED_EMBEDDINGS = ("full_sequence", "tail_focus", "pacf", "weighted")
 
@@ -351,16 +351,16 @@ def _evaluate_variant(
         "cache_dir": args.cache_dir,
         "signature": signature,
         "retrieval_target": args.retrieval_target,
-        "retriever_impl": "faiss_v4",
+        "retrieval_backend": "faiss_v4",
         "cache_payload": "analysis",
-        "retriever_index_params": {
+        "retrieval_backend_params": {
             "index": "flat",
             "strict_history_only": False,
             "strict_timestamp_filter": True,
         },
     }
 
-    builder = RetrievalBuilder(rb_config, embedding_model)
+    builder = CausalRetrievalBuilder(rb_config, embedding_model)
     start = time.time()
     train_data, valid_data, test_data = datasets
     builder.build_if_needed(train_data, valid_data, test_data)

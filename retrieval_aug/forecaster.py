@@ -32,7 +32,7 @@ import torch
 import torch.nn as nn
 import logging
 
-from retrieval.retrieval_builder_v3 import RetrievalBuilder as TimestampCausalRetrievalBuilder
+from retrieval.causal_retrieval_builder import CausalRetrievalBuilder
 
 logger = logging.getLogger(__name__)
 if not logger.handlers:
@@ -244,27 +244,14 @@ class Model(nn.Module):
 
         self.embedding_model_config = embedding_cfg
         self._retrieval_encoder_tag = self._embedding_model_tag(self.embedding_model_config)
-        self.retriever_impl = str(getattr(configs, "retriever_impl", "faiss_v4") or "faiss_v4").lower()
-        if self.retriever_impl not in {"faiss_v4", "v4"}:
-            raise ValueError(
-                f"Unsupported retriever_impl={self.retriever_impl}; "
-                "timestamp-causal retrieval requires 'faiss_v4'."
-            )
-        self.retrieval_builder_impl = str(
-            getattr(configs, "retrieval_builder_impl", "timestamp_causal") or "timestamp_causal"
-        ).lower()
-        if self.retrieval_builder_impl not in {"timestamp_causal", "v3"}:
-            raise ValueError(
-                f"Unsupported retrieval_builder_impl={self.retrieval_builder_impl}; "
-                "expected 'timestamp_causal' (alias: 'v3')."
-            )
-        raw_index_params = getattr(configs, "retriever_index_params", None)
-        if raw_index_params is None:
-            self.retriever_index_params: Dict[str, Any] = {}
-        elif isinstance(raw_index_params, dict):
-            self.retriever_index_params = dict(raw_index_params)
+        self.retrieval_backend = str(getattr(configs, "retrieval_backend", "faiss_v4") or "faiss_v4").lower()
+        raw_backend_params = getattr(configs, "retrieval_backend_params", None)
+        if raw_backend_params is None:
+            self.retrieval_backend_params: Dict[str, Any] = {}
+        elif isinstance(raw_backend_params, dict):
+            self.retrieval_backend_params = dict(raw_backend_params)
         else:
-            raise ValueError("retriever_index_params must be a mapping/dict when provided")
+            raise ValueError("retrieval_backend_params must be a mapping/dict when provided")
 
     @staticmethod
     def _embedding_model_tag(embedding_cfg: Dict[str, Any]) -> str:
@@ -280,12 +267,12 @@ class Model(nn.Module):
 
     def _build_retrieval_signature(self) -> str:
         return (
-            f"raf_context_concat_timestamp_causal_v3_"
+            f"raf_context_concat_causal_builder_"
             f"sl{self.seq_len}_pl{self.pred_len}_c{self.channels}_"
             f"kb{self.kb_stride}_topk{self.topk}_"
             f"norm{self.concat_norm_mode}_"
             f"enc{self._retrieval_encoder_tag}_"
-            f"retr{self.retriever_impl}"
+            f"backend{self.retrieval_backend}"
         )
 
     def _build_embedding_model_config(self) -> Dict[str, Any]:
@@ -574,7 +561,7 @@ class Model(nn.Module):
         return torch.sigmoid(logits).view(batch_size, 1, 1)
 
     def _select_retrieval_builder_class(self):
-        return TimestampCausalRetrievalBuilder
+        return CausalRetrievalBuilder
 
     # -----------------------------
     # Dataset preparation
@@ -590,11 +577,11 @@ class Model(nn.Module):
         - Exclude overlapping train windows via (earliest_time, latest_time) logic.
         - Build FAISS over encoder-encoded train series per variable; queries are encoded similarly.
         """
-        # Delegate dataset preparation and index building to RetrievalBuilder.
+        # Delegate dataset preparation and index building to CausalRetrievalBuilder.
         if self._prepared:
             return
 
-        # Build config for the RetrievalBuilder from current model settings
+        # Build config for CausalRetrievalBuilder from current model settings.
         rb_config = {
             "seq_len": int(self.seq_len),
             "pred_len": int(self.pred_len),
@@ -602,12 +589,12 @@ class Model(nn.Module):
             "signature": self._build_retrieval_signature(),
             "topk": int(self.topk),
             "kb_stride": int(self.kb_stride),
-            "retriever_impl": self.retriever_impl,
-            "retriever_index_params": {
+            "retrieval_backend": self.retrieval_backend,
+            "retrieval_backend_params": {
                 "index": "flat",
                 "strict_history_only": False,
                 "strict_timestamp_filter": True,
-                **self.retriever_index_params,
+                **self.retrieval_backend_params,
             },
             "normalize_embeddings": bool(self.normalize_embeddings),
             "normalize_eps": float(self.normalize_eps),
@@ -618,7 +605,7 @@ class Model(nn.Module):
         }
 
         logger.info(
-            "[RetrievalAugmentedForecaster] Using RetrievalBuilder to prepare dataset and build indices..."
+            "[RetrievalAugmentedForecaster] Using CausalRetrievalBuilder to prepare dataset and build indices..."
         )
         rb_cls = self._select_retrieval_builder_class()
         rb = rb_cls(rb_config, model=None)

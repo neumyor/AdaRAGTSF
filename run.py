@@ -347,35 +347,22 @@ def _add_model_specific_arguments(parser):
                 name="embedding_model",
                 kwargs=dict(
                     default=None,
-                    help="Embedding model config dict forwarded to the timestamp-causal RetrievalBuilder/embedding_model_factory",
+                    help="Embedding model config dict forwarded to CausalRetrievalBuilder/embedding_model_factory",
                 ),
             ),
             dict(
-                name="retriever_impl",
+                name="retrieval_backend",
                 kwargs=dict(
                     type=str,
                     default="faiss_v4",
-                    choices=[
-                        "faiss_v4",
-                        "v4",
-                    ],
-                    help="Timestamp-causal retrieval backend used by RetrievalAugmentedForecaster",
+                    help="Vector retrieval backend used by the causal retrieval builder",
                 ),
             ),
             dict(
-                name="retriever_index_params",
+                name="retrieval_backend_params",
                 kwargs=dict(
                     default=None,
-                    help="FAISS v4 index params dict; timestamp causality keeps strict_timestamp_filter enabled by default",
-                ),
-            ),
-            dict(
-                name="retrieval_builder_impl",
-                kwargs=dict(
-                    type=str,
-                    default="timestamp_causal",
-                    choices=["timestamp_causal", "v3"],
-                    help="Retrieval builder selector for RetrievalAugmentedForecaster; timestamp_causal is the canonical v3 builder",
+                    help="Backend-specific vector index params dict; causal timestamp filtering is enabled by default for faiss_v4",
                 ),
             ),
             dict(

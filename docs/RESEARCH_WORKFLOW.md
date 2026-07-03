@@ -114,5 +114,5 @@ Use short tags consistently:
 - Some datasets show hard-bucket gains while losing overall performance; those
   should be reported as mixed, not success.
 - Retrieval backend settings are part of the scientific protocol. Current
-  retrieval experiments should use the timestamp-causal `faiss_v4` path, and
-  comparisons must be regenerated when those settings change.
+  retrieval experiments should use the canonical causal retrieval builder, and
+  comparisons must be regenerated when backend settings change.

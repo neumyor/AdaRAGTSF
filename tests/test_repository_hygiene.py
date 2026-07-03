@@ -54,6 +54,7 @@ def test_legacy_retrieval_builders_are_removed() -> None:
     forbidden_builder_files = [
         "retrieval/retrieval_builder.py",
         "retrieval/retrieval_builder_v2.py",
+        "retrieval/retrieval_builder_v3.py",
         "retrieval/process/faiss_retrieval.py",
         "retrieval/process/faiss_retrieval_v2.py",
         "retrieval/process/faiss_retrieval_v3.py",

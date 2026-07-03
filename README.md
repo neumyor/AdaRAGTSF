@@ -81,8 +81,8 @@ uv run python run.py --config configs/baselines/weather_phaseformer_192_96.yaml
 - 如果机器 CUDA 版本不同，请先安装匹配的 PyTorch wheel，或调整 `requirements.txt`
   中的 PyTorch 安装源。
 - 如果没有可用 GPU，在 YAML 中设置 `device.use_gpu: false`。
-- 很多单元测试不需要 FAISS，但检索增强实验需要与所选 `retriever_impl` 兼容的
-  FAISS 环境。
+- 很多单元测试不需要 FAISS，但检索增强实验需要安装所选 `retrieval_backend`
+  对应的向量检索依赖；当前默认后端是 `faiss_v4`。
 - 不要提交 `.venv/`、`outputs/`、`cache/`、checkpoint、`.npy`、`.npz`、
   `.pt`、`.pth` 等本地生成文件。
 
@@ -225,9 +225,8 @@ model:
     retrieval_aug_method: context_concat
     fusion_layout: in_context
     concat_norm_mode: none
-    retriever_impl: faiss_v4
-    retrieval_builder_impl: timestamp_causal
-    retriever_index_params:
+    retrieval_backend: faiss_v4
+    retrieval_backend_params:
       index: flat
       strict_history_only: false
       strict_timestamp_filter: true
@@ -358,10 +357,10 @@ retrieval:
 缓存签名包含核心检索字段，例如 `seq_len`、`pred_len`、通道数、`kb_stride`、
 `topk`、归一化模式、embedding 标识和检索后端。
 
-当前正式检索构建器是 timestamp-causal builder，也就是 `retrieval_builder_v3.py`。
-它通过 `FaissRetrievalV4` 的时间戳后过滤保证检索邻居满足
-`corpus_timestamp < query_timestamp`。旧的非 timestamp-causal builder 已不再是
-项目运行路径。
+当前正式检索构建器是 `causal_retrieval_builder.py`。它负责时间戳因果约束、
+缓存组织和 split 预计算；具体向量检索由 `retrieval_backend` 选择。当前默认
+backend 是 `faiss_v4`，它通过时间戳后过滤保证检索邻居满足
+`corpus_timestamp < query_timestamp`。
 
 一次合成数据回测中，`minimal` cache 相比 `analysis` cache 从 2.866MB 降到
 0.381MB，减少约 86.71%，加载时间从约 7.2ms 降到 0.7ms。实际收益会随

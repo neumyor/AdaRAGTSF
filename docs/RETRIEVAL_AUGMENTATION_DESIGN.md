@@ -38,16 +38,32 @@ retrieval_aug_method: context_concat
 It retrieves neighbor history/future windows and builds a longer context sequence
 for the chosen backbone.
 
-All official retrieval-augmented runs use the timestamp-causal retrieval builder
-(`retrieval_builder_v3.py`) with `FaissRetrievalV4`. The causal invariant is:
+All official retrieval-augmented runs use `causal_retrieval_builder.py`. The
+builder owns timestamp causality, cache layout, and split precomputation. The
+vector search implementation is selected by `retrieval_backend`; the current
+default backend is `faiss_v4`.
+
+The causal invariant is:
 
 ```text
 corpus_timestamp < query_timestamp
 ```
 
-This is enforced inside the retrieval backend with timestamp metadata, not by
-ad hoc split-name assumptions. Older non timestamp-causal builders are not part
-of the supported experiment path.
+This is enforced with timestamp metadata, not by ad hoc split-name assumptions.
+Older builder versions are not part of the supported experiment path.
+
+## Adding A Vector Backend
+
+Do not add `retrieval_builder_v4.py` or another numbered builder. The builder is
+the stable orchestration layer; vector search implementations are plugins.
+
+A new backend should:
+
+1. implement the retrieval process API used by `FaissRetrievalV4`
+2. accept backend-specific parameters through `retrieval_backend_params`
+3. preserve timestamp-based causal filtering semantics
+4. register itself through `register_vector_backend(name, backend_cls)`
+5. document backend-specific parameters in the relevant config/docs
 
 Supported fusion layouts:
 

@@ -67,6 +67,9 @@ Hard constraints:
   `configs/hard_sample_tuning/` or `configs/etth1_patchtst_tuning/`.
 - Do not place retrieval-augmented adapters under `models/`; keep them under
   `retrieval_aug/` and register a single stable entry point in `exp/exp_basic.py`.
+- Do not add numbered retrieval builders. `retrieval/causal_retrieval_builder.py`
+  is the stable builder; add new vector search implementations as registered
+  backends selected by `retrieval_backend`.
 - Do not add one-off runner scripts like `run_dataset_model_iter17.sh`.
 - Do not add project-specific historical names that are unrelated to the current
   research question.
@@ -77,8 +80,8 @@ Hard constraints:
 
 - Configs should default to ignored output locations, normally `./outputs/runs`
   and `./outputs/difficulty/...`.
-- Retrieval-augmented training configs should use
-  `retrieval_cache_payload: minimal`; use `analysis` only for tools that need
+- Retrieval-augmented training configs should use `retrieval_cache_payload:
+  minimal`; use `analysis` only for tools that need
   full split tensors or neighbor inspection.
 - Add only representative configs that document a reusable protocol.
 - Temporary sweep configs belong outside git, under `outputs/` or a private run

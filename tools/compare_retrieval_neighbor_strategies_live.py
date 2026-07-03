@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare RetrievalBuilder neighbor errors across multiple strategies using shared configs."""
+"""Compare CausalRetrievalBuilder neighbor errors across multiple strategies using shared configs."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ DEFAULT_STRATEGIES = ("full_sequence", "tail_focus", "pacf")
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Build RetrievalBuilder instances with identical KB settings but different strategies "
+            "Build CausalRetrievalBuilder instances with identical KB settings but different strategies "
             "and compare neighbor future errors against the ground-truth future."
         )
     )
@@ -202,7 +202,7 @@ def evaluate_strategy(strategy: str, base_cfg: edict, args: argparse.Namespace) 
             raise ValueError("step_subset strategy requires --subset-steps")
         cfg.subset_steps = args.subset_steps
 
-    print(f"\n[info] Building RetrievalBuilder for strategy '{strategy}'")
+    print(f"\n[info] Building CausalRetrievalBuilder for strategy '{strategy}'")
     builder, _, _, test_set = base.get_retrieval_builder(cfg)
 
     if args.channel_idx >= 0:

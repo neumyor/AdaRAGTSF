@@ -52,4 +52,5 @@ retrieval improves over the matching backbone.
 2. Split future summaries by criterion: strict top10-30 success vs. exploratory
    top10-50 evidence.
 3. Regenerate comparisons when changing retrieval backend settings. Current
-   retrieval experiments should use the timestamp-causal `faiss_v4` protocol.
+   retrieval experiments should use `causal_retrieval_builder.py` with the
+   documented backend settings.

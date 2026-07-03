@@ -1,10 +1,10 @@
 """
-Timestamp-causal RetrievalBuilder.
+Causal retrieval builder.
 
 Design goals:
  - Timestamp-first causal filtering: builder only passes absolute timestamps.
- - Retrieval logic (causal gating) is handled inside FaissRetrievalV4.
- - No compatibility guarantees for FAISS retrieval versions prior to v4.
+ - Retrieval logic is delegated to a pluggable vector backend.
+ - Cache layout is owned here so model code does not depend on backend details.
 """
 from __future__ import annotations
 
@@ -18,8 +18,24 @@ from tqdm import tqdm
 from retrieval.embedding_model_factory import build_embedding_model
 from retrieval.process import FaissRetrievalV4
 
+_VECTOR_BACKENDS = {
+    "faiss_v4": FaissRetrievalV4,
+}
 
-class _DatasetCollectorV3:
+
+def register_vector_backend(name: str, backend_cls: Any) -> None:
+    """Register a vector retrieval backend for CausalRetrievalBuilder."""
+    key = str(name or "").strip().lower()
+    if not key:
+        raise ValueError("Backend name must be non-empty")
+    _VECTOR_BACKENDS[key] = backend_cls
+
+
+def available_vector_backends() -> List[str]:
+    return sorted(_VECTOR_BACKENDS)
+
+
+class _DatasetCollector:
     def __init__(self, seq_len: int, pred_len: int, channels: int, channels_list: Optional[List[int]]) -> None:
         self.seq_len = int(seq_len)
         self.pred_len = int(pred_len)
@@ -75,14 +91,14 @@ class _DatasetCollectorV3:
         return vals, futs, tfs, tps, timestamps
 
 
-class _QueryPrecomputerV3:
+class _QueryPrecomputer:
     def __init__(
         self,
         channels: int,
         hidden_dim: int,
         topk: int,
         model: Any,
-        retrievers: List[FaissRetrievalV4],
+        retrievers: List[Any],
         normalize_embeddings: bool,
         normalize_eps: float,
         device: torch.device,
@@ -137,7 +153,7 @@ class _QueryPrecomputerV3:
 
         bq = int(batch_queries) if batch_queries is not None else min(16, max(1, n))
 
-        for s in tqdm(range(0, n, bq), desc=f"RetrievalBuilderV3: precomputing Top-K neighbors in {split}, batch_queries={bq}"):
+        for s in tqdm(range(0, n, bq), desc=f"CausalRetrievalBuilder: precomputing Top-K neighbors in {split}, batch_queries={bq}"):
             e = min(n, s + bq)
             x_chunk = query_tensor[s:e, :, :]
             x_chunk = x_chunk.to(getattr(self.model, "device", self.device), non_blocking=True)
@@ -176,7 +192,7 @@ class _QueryPrecomputerV3:
         return {"nn_time_idx": nn_idx}
 
 
-class _NeighborInspectorV3:
+class _NeighborInspector:
     def __init__(self) -> None:
         self._raw_split_data: Dict[str, Dict[str, Any]] = {}
 
@@ -210,7 +226,7 @@ class _NeighborInspectorV3:
             missing = [key for key in required if key not in split_dict]
             if missing:
                 raise RuntimeError(
-                    f"Cache for split '{split}' is missing {missing}; rebuild caches with the timestamp-causal builder."
+                    f"Cache for split '{split}' is missing {missing}; rebuild caches with cache_payload='analysis'."
                 )
             hydrated[split] = {
                 "values": split_dict["full_values"],
@@ -328,9 +344,9 @@ class _NeighborInspectorV3:
         }
 
 
-class RetrievalBuilder:
-    def __init__(self, retrieval_builder_config: Dict[str, Any], model: Any = None) -> None:
-        self.config = dict(retrieval_builder_config or {})
+class CausalRetrievalBuilder:
+    def __init__(self, builder_config: Dict[str, Any], model: Any = None) -> None:
+        self.config = dict(builder_config or {})
         self.model = model
 
         try:
@@ -346,17 +362,17 @@ class RetrievalBuilder:
             else:
                 raise ValueError("channels must be an int or a list of ints")
         except KeyError as exc:
-            raise ValueError(f"Missing required retrieval_builder_config key: {exc}")
+            raise ValueError(f"Missing required builder_config key: {exc}")
 
         embedding_cfg = self.config.get("embedding_model")
         if self.model is None:
             if embedding_cfg is None:
-                raise ValueError("RetrievalBuilderV3 requires either a model instance or embedding_model config")
+                raise ValueError("CausalRetrievalBuilder requires either a model instance or embedding_model config")
             self.model = build_embedding_model(dict(embedding_cfg), seq_len=self.seq_len)
 
         signature = self.config.get("signature")
         if signature is None or not str(signature).strip():
-            raise ValueError("retrieval_builder_config must include a non-empty 'signature'")
+            raise ValueError("builder_config must include a non-empty 'signature'")
 
         self.signature = str(signature).strip()
         self.cache_payload = str(self.config.get("cache_payload", "minimal") or "minimal").lower()
@@ -367,16 +383,19 @@ class RetrievalBuilder:
         self.topk = int(self.config.get("topk", 5))
         self.kb_stride = int(self.config.get("kb_stride", 1))
 
-        self.retriever_impl = str(self.config.get("retriever_impl", "faiss_v4") or "faiss_v4").lower()
-        if self.retriever_impl not in ("faiss_v4", "v4"):
-            raise ValueError("RetrievalBuilderV3 only supports retriever_impl in {'faiss_v4', 'v4'}")
+        self.retrieval_backend = str(self.config.get("retrieval_backend", "faiss_v4") or "faiss_v4").lower()
+        if self.retrieval_backend not in _VECTOR_BACKENDS:
+            raise ValueError(
+                f"Unsupported retrieval_backend={self.retrieval_backend}. "
+                f"Available backends: {sorted(_VECTOR_BACKENDS)}"
+            )
 
-        self.retriever_index_params = {
+        self.retrieval_backend_params = {
             "index": "flat",
             "strict_history_only": False,
             "strict_timestamp_filter": True,
         }
-        self.retriever_index_params.update(dict(self.config.get("retriever_index_params", {}) or {}))
+        self.retrieval_backend_params.update(dict(self.config.get("retrieval_backend_params", {}) or {}))
         self.normalize_embeddings = bool(self.config.get("normalize_embeddings", False))
         self.normalize_eps = float(self.config.get("normalize_eps", 1e-6))
         self.retrieval_target = str(self.config.get("retrieval_target", "values"))
@@ -390,8 +409,8 @@ class RetrievalBuilder:
         self.retrieval_dict: Optional[Dict[str, Dict[str, np.ndarray]]] = None
         self._split_time_pairs: Optional[Dict[str, List[Tuple[Tuple, Tuple]]]] = None
         self._split_timestamps: Optional[Dict[str, List[int]]] = None
-        self.retrievers: Optional[List[FaissRetrievalV4]] = None
-        self._inspector: Optional[_NeighborInspectorV3] = None
+        self.retrievers: Optional[List[Any]] = None
+        self._inspector: Optional[_NeighborInspector] = None
         self._prepared = False
 
     def _cache_paths(self) -> Dict[str, Dict[str, str]]:
@@ -422,7 +441,7 @@ class RetrievalBuilder:
         self._split_timestamps = {split: self.kb_dict[split].get("timestamps", []) for split in self.kb_dict}
         self._inspector = None
         if self.cache_payload == "analysis":
-            inspector = _NeighborInspectorV3()
+            inspector = _NeighborInspector()
             inspector.hydrate_from_kb(self.kb_dict)
             self._inspector = inspector
         self._prepared = True
@@ -468,8 +487,8 @@ class RetrievalBuilder:
         if self._load_cache():
             return
 
-        collector = _DatasetCollectorV3(self.seq_len, self.pred_len, self.channels, self.channels_list)
-        inspector = _NeighborInspectorV3()
+        collector = _DatasetCollector(self.seq_len, self.pred_len, self.channels, self.channels_list)
+        inspector = _NeighborInspector()
 
         tr_vals, tr_futs, tr_tfs, tr_pairs, tr_ts = collector.collect(train_data, absolute_ts_offset=0)
         va_vals, va_futs, va_tfs, va_pairs, va_ts = collector.collect(valid_data, absolute_ts_offset=len(train_data))
@@ -535,10 +554,11 @@ class RetrievalBuilder:
         inspector.record_split("test", te_vals, te_futs, te_tfs, te_pairs, te_ts)
 
         self.retrievers = []
+        retriever_cls = _VECTOR_BACKENDS[self.retrieval_backend]
         for _ in range(self.channels):
-            retr = FaissRetrievalV4(params=self.retriever_index_params)
+            retr = retriever_cls(params=self.retrieval_backend_params)
             retr.metric = "l2"
-            retr.begin_index(dim=self.hidden_dim, metric="l2", params=self.retriever_index_params)
+            retr.begin_index(dim=self.hidden_dim, metric="l2", params=self.retrieval_backend_params)
             self.retrievers.append(retr)
 
         target_device = self.device if self.device is not None else getattr(self.model, "device", torch.device("cpu"))
@@ -552,7 +572,7 @@ class RetrievalBuilder:
         chunk = min(self.max_encode_batch, 64)
 
         with torch.no_grad():
-            for s in tqdm(range(0, n_corpus, chunk), desc=f"RetrievalBuilderV3: building FAISS indices, chunk={chunk}"):
+            for s in tqdm(range(0, n_corpus, chunk), desc=f"CausalRetrievalBuilder: building vector indices, chunk={chunk}"):
                 e = min(n_corpus, s + chunk)
                 x_chunk = corpus_tensor[s:e, :, :]
                 model_device = getattr(self.model, "device", target_device)
@@ -583,7 +603,7 @@ class RetrievalBuilder:
                 for ch in range(self.channels):
                     self.retrievers[ch].add(h_chunk[:, ch, :], meta=meta_chunk)
 
-        qp = _QueryPrecomputerV3(
+        qp = _QueryPrecomputer(
             channels=self.channels,
             hidden_dim=self.hidden_dim,
             topk=self.topk,
@@ -621,7 +641,7 @@ class RetrievalBuilder:
         topk: Optional[int] = None,
     ):
         if not self._prepared:
-            raise RuntimeError("RetrievalBuilder has not been built yet. Call build_if_needed first.")
+            raise RuntimeError("CausalRetrievalBuilder has not been built yet. Call build_if_needed first.")
         if self._inspector is None:
             raise RuntimeError(
                 "Neighbor inspector is not available from minimal caches. "

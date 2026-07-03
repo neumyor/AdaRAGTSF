@@ -437,7 +437,7 @@ class FaissRetrievalV4(IRetrievalProcess):
                 valid = ts_arr >= 0
                 if np.any(valid):
                     valid_ts = ts_arr[valid]
-                    # Builder v3 guarantees monotonic timestamps; guard here for robustness.
+                    # The causal builder guarantees monotonic timestamps; guard here for robustness.
                     if np.all(valid_ts[1:] >= valid_ts[:-1]):
                         return int(bisect_right(valid_ts.tolist(), int(query_timestamp) - 1))
 

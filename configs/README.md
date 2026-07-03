@@ -43,8 +43,9 @@ model:
   retrieval_aug:
     retrieval_aug_method: context_concat
     fusion_layout: in_context
-    retriever_impl: faiss_v4
-    retrieval_builder_impl: timestamp_causal
+    retrieval_backend: faiss_v4
+    retrieval_backend_params:
+      index: flat
   gate:
     difficulty_mode: original
 ```
@@ -96,5 +97,5 @@ Before comparing baseline and retrieval-augmented runs, verify:
 - same selected channels
 - compatible backbone hyperparameters
 - same difficulty file when difficulty gating is enabled
-- same timestamp-causal retrieval backend settings and embedding model when comparing retrieval variants
+- same causal retrieval backend settings and embedding model when comparing retrieval variants
 - same metric calculation script

@@ -102,9 +102,9 @@ Converts a dict to an argparse-like namespace, asserting required dataset keys e
 Rebuilds `(dataset, dataloader)` using `data_provider` from saved args.
 - **Parameters**: `args_dict`: dataset argument dictionary; `split`: `'train'|'val'|'test'`.
 
-### `build_retrieval_builder(builder_config, model, version='timestamp_causal')`
-Instantiates the canonical timestamp-causal retrieval builder from config + model.
-- **Parameters**: `builder_config`: config dict; `model`: encoder module; `version`: `'timestamp_causal'|'v3'`.
+### `build_retrieval_builder(builder_config, model)`
+Instantiates the canonical causal retrieval builder from config + model.
+- **Parameters**: `builder_config`: config dict; `model`: encoder module.
 
 ### `ensure_built(builder, datasets)`
 Calls `build_if_needed` on the provided builder with `(train, val, test)` datasets.
