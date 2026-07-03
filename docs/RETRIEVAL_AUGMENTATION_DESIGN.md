@@ -40,8 +40,8 @@ for the chosen backbone.
 
 All official retrieval-augmented runs use `causal_retrieval_builder.py`. The
 builder owns timestamp causality, cache layout, and split precomputation. The
-vector search implementation is selected by `retrieval_backend`; the current
-default backend is `faiss_v4`.
+vector search implementation is selected by `retrieval_backend`; current
+backends include `faiss` and `lancedb`.
 
 The causal invariant is:
 
@@ -59,7 +59,7 @@ the stable orchestration layer; vector search implementations are plugins.
 
 A new backend should:
 
-1. implement the retrieval process API used by `FaissRetrievalV4`
+1. implement the retrieval process API used by existing backends
 2. accept backend-specific parameters through `retrieval_backend_params`
 3. preserve timestamp-based causal filtering semantics
 4. register itself through `register_vector_backend(name, backend_cls)`

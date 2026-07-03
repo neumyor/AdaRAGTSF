@@ -17,7 +17,7 @@ and focused on that research question.
 - Preferred commands:
 
   ```bash
-  uv run pytest
+  uv run python -m pytest
   uv run python3 -m py_compile run.py tools/*.py
   ```
 
@@ -70,6 +70,8 @@ Hard constraints:
 - Do not add numbered retrieval builders. `retrieval/causal_retrieval_builder.py`
   is the stable builder; add new vector search implementations as registered
   backends selected by `retrieval_backend`.
+- Backend tests must exercise the real backend when feasible. Do not replace
+  LanceDB/FAISS behavior with mocks for causal filtering tests.
 - Do not add one-off runner scripts like `run_dataset_model_iter17.sh`.
 - Do not add project-specific historical names that are unrelated to the current
   research question.
@@ -140,7 +142,7 @@ Examples:
 ```text
 docs(project): define hard-sample retrieval workflow
 test(analysis): cover top-percent hard-sample comparison
-refactor(retrieval): isolate v4 builder selection
+refactor(retrieval): isolate vector backend selection
 chore(repo): remove generated experiment artifacts
 ```
 

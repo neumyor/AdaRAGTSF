@@ -43,7 +43,7 @@ model:
   retrieval_aug:
     retrieval_aug_method: context_concat
     fusion_layout: in_context
-    retrieval_backend: faiss_v4
+    retrieval_backend: faiss
     retrieval_backend_params:
       index: flat
   gate:
@@ -57,6 +57,11 @@ explicitly needs full split tensors:
 retrieval:
   retrieval_cache_payload: minimal  # use analysis only for neighbor inspection tools
 ```
+
+The causal builder is backend-open. Current supported `retrieval_backend` values:
+
+- `faiss`
+- `lancedb`
 
 This keeps the combinatorics explicit: the same retrieval augmentation method can
 wrap different backbones, and the same backbone can be evaluated with or without

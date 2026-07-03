@@ -354,7 +354,7 @@ def _add_model_specific_arguments(parser):
                 name="retrieval_backend",
                 kwargs=dict(
                     type=str,
-                    default="faiss_v4",
+                    default="faiss",
                     help="Vector retrieval backend used by the causal retrieval builder",
                 ),
             ),
@@ -362,7 +362,7 @@ def _add_model_specific_arguments(parser):
                 name="retrieval_backend_params",
                 kwargs=dict(
                     default=None,
-                    help="Backend-specific vector index params dict; causal timestamp filtering is enabled by default for faiss_v4",
+                    help="Backend-specific vector index params dict; causal timestamp filtering is enabled by default for faiss",
                 ),
             ),
             dict(

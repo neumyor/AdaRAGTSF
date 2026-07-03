@@ -201,7 +201,7 @@ def build_builder_config(signature: str,
         "topk": int(topk),
         "kb_stride": int(kb_stride),
         "retrieval_target": "values",
-        "retrieval_backend": "faiss_v4",
+        "retrieval_backend": "faiss",
         "cache_payload": "analysis",
         "retrieval_backend_params": {
             "index": "flat",

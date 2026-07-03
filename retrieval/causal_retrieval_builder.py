@@ -16,10 +16,11 @@ import torch
 from tqdm import tqdm
 
 from retrieval.embedding_model_factory import build_embedding_model
-from retrieval.process import FaissRetrievalV4
+from retrieval.process import FaissRetrieval, LanceDBRetrieval
 
 _VECTOR_BACKENDS = {
-    "faiss_v4": FaissRetrievalV4,
+    "faiss": FaissRetrieval,
+    "lancedb": LanceDBRetrieval,
 }
 
 
@@ -383,7 +384,7 @@ class CausalRetrievalBuilder:
         self.topk = int(self.config.get("topk", 5))
         self.kb_stride = int(self.config.get("kb_stride", 1))
 
-        self.retrieval_backend = str(self.config.get("retrieval_backend", "faiss_v4") or "faiss_v4").lower()
+        self.retrieval_backend = str(self.config.get("retrieval_backend", "faiss") or "faiss").lower()
         if self.retrieval_backend not in _VECTOR_BACKENDS:
             raise ValueError(
                 f"Unsupported retrieval_backend={self.retrieval_backend}. "

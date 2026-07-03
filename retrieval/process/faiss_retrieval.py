@@ -18,9 +18,9 @@ except Exception:
     _has_faiss = False
 
 
-class FaissRetrievalV4(IRetrievalProcess):
+class FaissRetrieval(IRetrievalProcess):
     """
-    FAISS retrieval v4 (rolling temporal window indexing):
+    FAISS retrieval (rolling temporal window indexing):
     - Stores corpus vectors in rolling temporal blocks.
     - For a query in block n, only searches blocks [0, n-1] to guarantee no future leakage.
     - Parallelizes cross-block search with ThreadPoolExecutor.
@@ -44,7 +44,7 @@ class FaissRetrievalV4(IRetrievalProcess):
     - max_workers: int, thread workers for parallel block search (default: 8)
     - min_parallel_blocks: int, enable threading when block count >= this value (default: 2)
     - persistent_executor: bool, reuse one ThreadPoolExecutor across searches (default: True)
-    - faiss_omp_threads: int, FAISS CPU threads during v4 search (default: 1)
+    - faiss_omp_threads: int, FAISS CPU threads during search (default: 1)
     - use_gpu: bool, build/search block indices on GPU when available (default: False)
     - gpu_devices: List[int], CUDA device ids for block placement (default: [0])
     - gpu_use_float16: bool, enable FP16 on GPU FAISS indices (default: False)
@@ -56,14 +56,14 @@ class FaissRetrievalV4(IRetrievalProcess):
     - metric: "l2" or "ip".
     - Query block id can be inferred from filters (causal/time-based fields) or explicitly
       provided with filters["query_block_id"].
-    - If a query has no causal hint, v4 searches all available blocks.
+    - If a query has no causal hint, FAISS searches all available blocks.
     """
 
     DEFAULT_BLOCK_SIZE = 100000
 
     def __init__(self, params: Optional[Dict] = None) -> None:
         if not _has_faiss:
-            raise ImportError("faiss is required for FaissRetrievalV4")
+            raise ImportError("faiss is required for FaissRetrieval")
 
         cfg = {
             "block_size": self.DEFAULT_BLOCK_SIZE,
@@ -594,7 +594,7 @@ class FaissRetrievalV4(IRetrievalProcess):
             return idx
 
         raise ValueError(
-            "Unsupported index type for v4: expected 'flat', 'hnsw_flat', 'ivf_flat', or 'ivf_pq'"
+            "Unsupported index type for FAISS backend: expected 'flat', 'hnsw_flat', 'ivf_flat', or 'ivf_pq'"
         )
 
     def _take_pending(self, n_take: int) -> np.ndarray:
@@ -859,7 +859,3 @@ class FaissRetrievalV4(IRetrievalProcess):
                 }
             )
         return out
-
-
-class FaissRetrieval(FaissRetrievalV4):
-    """Optional alias for projects expecting class name FaissRetrieval."""

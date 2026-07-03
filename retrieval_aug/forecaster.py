@@ -244,7 +244,7 @@ class Model(nn.Module):
 
         self.embedding_model_config = embedding_cfg
         self._retrieval_encoder_tag = self._embedding_model_tag(self.embedding_model_config)
-        self.retrieval_backend = str(getattr(configs, "retrieval_backend", "faiss_v4") or "faiss_v4").lower()
+        self.retrieval_backend = str(getattr(configs, "retrieval_backend", "faiss") or "faiss").lower()
         raw_backend_params = getattr(configs, "retrieval_backend_params", None)
         if raw_backend_params is None:
             self.retrieval_backend_params: Dict[str, Any] = {}

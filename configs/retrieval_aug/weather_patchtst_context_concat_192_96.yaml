@@ -77,7 +77,7 @@ model:
     fusion_layout: no_future
     concat_norm_mode: none
     hidden_dim: 128
-    retrieval_backend: faiss_v4
+    retrieval_backend: faiss
     retrieval_backend_params:
       index: flat
       strict_history_only: false

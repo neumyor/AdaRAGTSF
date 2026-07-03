@@ -4,6 +4,7 @@
 # Deep Learning Framework (GPU builds via CUDA 12.1 wheels)
 # If your CUDA runtime differs, change the index URL accordingly (e.g., cu124)
 --index-url https://download.pytorch.org/whl/cu121
+--extra-index-url https://pypi.org/simple
 torch==2.4.1
 torchaudio==2.4.1  # Optional, but recommended for audio processing
 torchvision==0.19.1  # Optional, for vision tasks
@@ -14,9 +15,14 @@ numpy>=1.24.3
 # Data processing
 pandas
 PyYAML
+easydict
 
 # Machine learning utilities
 scikit-learn
+
+# Vector retrieval backends
+lancedb>=0.17
+pyarrow>=14
 
 # Progress bars
 tqdm
@@ -43,4 +49,3 @@ arch
 # Development and testing (optional)
 pytest  # For running tests
 filelock  # File locking utilities
-

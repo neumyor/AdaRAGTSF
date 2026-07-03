@@ -14,7 +14,7 @@ top10/top20/top30/top40/top50 等高难度样本桶上的表现。
 
 - `models/`：只放预测 backbone，包括 `PhaseFormer`、`PatchTST`、`SegRNN`、`TSMixer`
 - `retrieval_aug/`：放检索增强预测适配器，目前主入口是 `RetrievalAugmentedForecaster`
-- `retrieval/`：放检索构建器、embedding 工厂、FAISS/memory 检索后端
+- `retrieval/`：放检索构建器、embedding 工厂、FAISS/LanceDB 等检索后端
 - `tools/`：放难度生成、难样本分析、实验结果对比等 CLI 工具
 - `configs/`：只保留有代表性的实验协议配置，不保存大规模 sweep 配置
 
@@ -43,7 +43,7 @@ RAFLib/
 ├── exp/                    # 训练、验证、测试循环
 ├── models/                 # 预测 backbone
 ├── retrieval_aug/          # 检索增强预测适配器
-├── retrieval/              # 检索构建器、embedding、FAISS/memory 后端
+├── retrieval/              # 检索构建器、embedding、FAISS/LanceDB 后端
 ├── tools/                  # 难度与分析工具
 ├── scripts/                # 稳定的小型命令封装
 ├── docs/                   # 设计与流程文档
@@ -81,8 +81,8 @@ uv run python run.py --config configs/baselines/weather_phaseformer_192_96.yaml
 - 如果机器 CUDA 版本不同，请先安装匹配的 PyTorch wheel，或调整 `requirements.txt`
   中的 PyTorch 安装源。
 - 如果没有可用 GPU，在 YAML 中设置 `device.use_gpu: false`。
-- 很多单元测试不需要 FAISS，但检索增强实验需要安装所选 `retrieval_backend`
-  对应的向量检索依赖；当前默认后端是 `faiss_v4`。
+- 很多单元测试不需要向量检索库，但检索增强实验需要安装所选
+  `retrieval_backend` 对应的依赖；当前支持 `faiss` 和 `lancedb`。
 - 不要提交 `.venv/`、`outputs/`、`cache/`、checkpoint、`.npy`、`.npz`、
   `.pt`、`.pth` 等本地生成文件。
 
@@ -225,7 +225,7 @@ model:
     retrieval_aug_method: context_concat
     fusion_layout: in_context
     concat_norm_mode: none
-    retrieval_backend: faiss_v4
+    retrieval_backend: faiss
     retrieval_backend_params:
       index: flat
       strict_history_only: false
@@ -359,8 +359,22 @@ retrieval:
 
 当前正式检索构建器是 `causal_retrieval_builder.py`。它负责时间戳因果约束、
 缓存组织和 split 预计算；具体向量检索由 `retrieval_backend` 选择。当前默认
-backend 是 `faiss_v4`，它通过时间戳后过滤保证检索邻居满足
+backend 是 `faiss`，它通过时间戳后过滤保证检索邻居满足
 `corpus_timestamp < query_timestamp`。
+ETTh1 上的真实后端基准见
+`reports/retrieval_backend_etth1_benchmark.md`；当前常规实验仍推荐使用
+`faiss`。
+
+也可以切换到真实 LanceDB 后端：
+
+```yaml
+model:
+  retrieval_aug:
+    retrieval_backend: lancedb
+    retrieval_backend_params:
+      uri: ./cache/lancedb
+      strict_timestamp_filter: true
+```
 
 一次合成数据回测中，`minimal` cache 相比 `analysis` cache 从 2.866MB 降到
 0.381MB，减少约 86.71%，加载时间从约 7.2ms 降到 0.7ms。实际收益会随

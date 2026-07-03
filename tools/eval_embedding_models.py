@@ -351,7 +351,7 @@ def _evaluate_variant(
         "cache_dir": args.cache_dir,
         "signature": signature,
         "retrieval_target": args.retrieval_target,
-        "retrieval_backend": "faiss_v4",
+        "retrieval_backend": "faiss",
         "cache_payload": "analysis",
         "retrieval_backend_params": {
             "index": "flat",
