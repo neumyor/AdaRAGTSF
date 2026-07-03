@@ -24,7 +24,7 @@ print(PROJECT_ROOT)
 
 from data_provider.data_factory import data_provider
 from retrieval.embedding_model_factory import build_embedding_model
-from retrieval.retrieval_builder_v2 import RetrievalBuilder
+from retrieval.retrieval_builder_v3 import RetrievalBuilder
 
 SUPPORTED_EMBEDDINGS = ("full_sequence", "tail_focus", "pacf", "weighted")
 
@@ -351,6 +351,13 @@ def _evaluate_variant(
         "cache_dir": args.cache_dir,
         "signature": signature,
         "retrieval_target": args.retrieval_target,
+        "retriever_impl": "faiss_v4",
+        "cache_payload": "analysis",
+        "retriever_index_params": {
+            "index": "flat",
+            "strict_history_only": False,
+            "strict_timestamp_filter": True,
+        },
     }
 
     builder = RetrievalBuilder(rb_config, embedding_model)

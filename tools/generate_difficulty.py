@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from pathlib import Path
 from typing import Dict, Tuple
@@ -13,10 +12,9 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-PROJECT_ROOT = os.getcwd()
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
-print(PROJECT_ROOT)
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 from data_provider.data_factory import data_provider
 from exp.exp_basic import MODEL_REGISTRY
@@ -52,8 +50,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("logs/difficulty"),
-        help="Directory to store generated difficulty files (default: logs/difficulty).",
+        default=Path("outputs/difficulty"),
+        help="Directory to store generated difficulty files (default: outputs/difficulty).",
     )
     parser.add_argument(
         "--metric",

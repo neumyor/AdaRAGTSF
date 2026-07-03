@@ -1,4 +1,4 @@
-"""Helpers for rebuilding dataloaders and retrieval builders from saved arguments."""
+"""Helpers for rebuilding dataloaders and the timestamp-causal retrieval builder."""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -7,8 +7,7 @@ from typing import Any, Dict, Optional, Tuple
 import torch
 
 from data_provider.data_factory import data_provider
-from retrieval.retrieval_builder import RetrievalBuilder
-from retrieval.retrieval_builder_v2 import RetrievalBuilder as RetrievalBuilderV2
+from retrieval.retrieval_builder_v3 import RetrievalBuilder
 
 __all__ = [
     'ArgsNamespace',
@@ -48,18 +47,16 @@ def build_dataloader_from_args(args_dict: Dict[str, Any], split: str = 'test') -
 def build_retrieval_builder(
     builder_config: Dict[str, Any],
     model: torch.nn.Module,
-    version: str = 'v2',
-) -> RetrievalBuilder | RetrievalBuilderV2:
-    """Instantiate a retrieval builder (legacy or v2) using stored config dicts."""
+    version: str = 'timestamp_causal',
+) -> RetrievalBuilder:
+    """Instantiate the canonical timestamp-causal retrieval builder."""
     version = version.lower()
-    if version not in {'v1', 'v2'}:
-        raise ValueError("version must be 'v1' or 'v2'")
-    if version == 'v2':
-        return RetrievalBuilderV2(builder_config, model=model)
+    if version not in {'timestamp_causal', 'v3'}:
+        raise ValueError("version must be 'timestamp_causal' or 'v3'")
     return RetrievalBuilder(builder_config, model=model)
 
 
-def ensure_built(builder: RetrievalBuilder | RetrievalBuilderV2, datasets: Tuple[Any, Any, Any]) -> None:
+def ensure_built(builder: RetrievalBuilder, datasets: Tuple[Any, Any, Any]) -> None:
     """Ensure the builder has processed the provided train/val/test datasets."""
     train_data, val_data, test_data = datasets
     builder.build_if_needed(train_data, val_data, test_data)

@@ -1,22 +1,18 @@
 import os
 import torch
 from models import PhaseFormer
-from models import ConcatRetrievalRA
-from models import ConcatRA
-from models import ConcatGateRA
 from models import PatchTST
 from models import SegRNN
 from models import TSMixer
+from retrieval_aug import RetrievalAugmentedForecaster
 
 
 MODEL_REGISTRY = {
     'PhaseFormer': PhaseFormer,
-    'ConcatRetrievalRA': ConcatRetrievalRA,
-    'ConcatRA': ConcatRA,
-    'ConcatGateRA': ConcatGateRA,
     'PatchTST': PatchTST,
     'SegRNN': SegRNN,
     'TSMixer': TSMixer,
+    'RetrievalAugmentedForecaster': RetrievalAugmentedForecaster,
 }
 
 

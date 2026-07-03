@@ -1,0 +1,93 @@
+experiment:
+  task_name: long_term_forecast
+  is_training: 1
+  model_id: weather_raf_patchtst_context_concat_192_96
+  des: retrieval_aug_context_concat
+  model: RetrievalAugmentedForecaster
+  itr: 1
+  seed: 2026
+  use_dtw: false
+
+logging:
+  log_root: ./outputs/runs
+  log_dir: ""
+
+checkpoint:
+  init_checkpoint: ""
+  eval_checkpoint: ""
+
+data:
+  data: custom
+  root_path: ./data/weather/
+  data_path: weather.csv
+  features: M
+  target: OT
+  freq: h
+  embed: timeF
+  channel_limit: -1
+
+window:
+  seq_len: 192
+  label_len: 96
+  pred_len: 96
+  inverse: false
+
+training:
+  train_epochs: 10
+  batch_size: 32
+  learning_rate: 0.001
+  loss: MSE
+  lradj: none
+  use_amp: false
+  num_workers: 8
+
+device:
+  use_gpu: true
+  gpu: 0
+  gpu_auto: false
+  use_multi_gpu: false
+  devices: "0"
+
+retrieval:
+  normalize_embeddings: false
+  kb_stride: 4
+  max_encode_batch: 2048
+  retrieval_cache_dir: ./cache/retrieval
+  retrieval_cache_payload: minimal
+
+model:
+  name: RetrievalAugmentedForecaster
+  params:
+    enc_in: 21
+  backbone:
+    model_class: PatchTST
+    params:
+      enc_in: 21
+      d_model: 128
+      dropout: 0.1
+      factor: 1
+      n_heads: 8
+      d_ff: 256
+      activation: gelu
+      e_layers: 2
+      patch_len: 16
+      stride: 8
+  retrieval_aug:
+    retrieval_aug_method: context_concat
+    fusion_layout: no_future
+    concat_norm_mode: none
+    hidden_dim: 128
+    retriever_impl: faiss_v4
+    retrieval_builder_impl: timestamp_causal
+    retriever_index_params:
+      index: flat
+      strict_history_only: false
+      strict_timestamp_filter: true
+    embedding_model:
+      type: tail_focus
+      keep_steps: 32
+  gate:
+    difficulty_mode: original
+    difficulty_results_dir: ""
+    difficulty_file_suffix: error_difficulty
+    difficulty_dataset_label: weather

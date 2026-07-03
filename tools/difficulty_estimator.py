@@ -8,9 +8,9 @@ project conventions (``*_error_difficulty.npy`` and optional channel-level NPZ).
 Typical usage:
     python tools/difficulty_estimator.py \
         --config configs/weather_patchtst_192_96.yaml \
-        --checkpoint logs/.../checkpoints/checkpoint.pth \
+        --checkpoint outputs/.../checkpoints/checkpoint.pth \
         --dataset weather \
-        --output-dir logs/difficulty/weather_patchtst_192_96 \
+        --output-dir outputs/difficulty/weather_patchtst_192_96 \
         --metric mae \
         --high-quantile 0.8
 """
@@ -47,7 +47,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", required=True, type=str, help="YAML config consumed by run.py")
     parser.add_argument("--checkpoint", required=True, type=Path, help="Backbone checkpoint path")
     parser.add_argument("--dataset", default=None, type=str, help="Dataset tag for output files")
-    parser.add_argument("--output-dir", default="logs/difficulty", type=Path, help="Output directory")
+    parser.add_argument("--output-dir", default="outputs/difficulty", type=Path, help="Output directory")
     parser.add_argument("--metric", choices=["mae", "mse"], default="mae", help="Error metric")
     parser.add_argument("--splits", nargs="+", choices=SPLITS, default=list(SPLITS), help="Splits to process")
     parser.add_argument(

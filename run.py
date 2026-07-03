@@ -1,5 +1,10 @@
 """
-该脚本提供了检索增强模型的完整训练和测试流程
+YAML-driven entry point for the hard-sample retrieval-augmentation study.
+
+The central comparison in this repository is a plain forecasting backbone versus
+RetrievalAugmentedForecaster under the same dataset/window/channel/difficulty protocol.
+This file owns configuration loading, device setup, and experiment dispatch; the
+scientific logic lives in models/, retrieval_aug/, retrieval/, exp/, and tools/.
 """
 
 import argparse
@@ -186,6 +191,14 @@ def _flatten_yaml_config(raw_cfg: dict) -> dict:
                 if not isinstance(model_params, dict):
                     raise SystemExit("Section 'model.params' must be a mapping.")
                 flat_cfg.update(model_params)
+
+            for nested_name in ("retrieval_aug", "fusion", "gate"):
+                nested_cfg = model_cfg.get(nested_name)
+                if nested_cfg is None:
+                    continue
+                if not isinstance(nested_cfg, dict):
+                    raise SystemExit(f"Section 'model.{nested_name}' must be a mapping.")
+                flat_cfg.update(nested_cfg)
         else:
             raise SystemExit("Section 'model' must be either a string or a mapping.")
 
@@ -207,7 +220,7 @@ def _validate_yaml_fields(flat_cfg: dict, parser: argparse.ArgumentParser):
         raise SystemExit(
             "Unknown config keys in YAML: "
             + ", ".join(unknown_keys)
-            + "\nHint: use run.py argument destinations (e.g., 'seq_len', 'concat_scheme')."
+            + "\nHint: use run.py argument destinations (e.g., 'seq_len', 'fusion_layout')."
         )
 
     choice_constraints = _collect_choice_constraints(parser)
@@ -262,8 +275,8 @@ def _add_model_specific_arguments(parser):
             group.add_argument(*option_strings, **kwargs)
 
     register_group(
-        "ConcatRetrievalRA",
-        "concatretrievalra",
+        "RetrievalAugmentedForecaster",
+        "retrievalaugmented",
         [
             dict(
                 name="backbone_model_class",
@@ -271,7 +284,7 @@ def _add_model_specific_arguments(parser):
                     type=str,
                     default="PhaseFormer",
                     choices=["PhaseFormer", "PatchTST", "SegRNN", "TSMixer"],
-                    help="Backbone model class used by ConcatRetrievalRA (e.g., PhaseFormer, PatchTST, SegRNN, TSMixer)",
+                    help="Backbone model class used by RetrievalAugmentedForecaster (e.g., PhaseFormer, PatchTST, SegRNN, TSMixer)",
                 ),
             ),
             dict(
@@ -282,11 +295,28 @@ def _add_model_specific_arguments(parser):
                 ),
             ),
             dict(
-                name="concat_scheme",
+                name="retrieval_aug_method",
+                kwargs=dict(
+                    type=str,
+                    default="context_concat",
+                    choices=["context_concat"],
+                    help="Retrieval augmentation method.",
+                ),
+            ),
+            dict(
+                name="fusion_layout",
                 kwargs=dict(
                     type=str,
                     default="in_context",
-                    help="Concatenation scheme for ConcatRetrievalRA: ['in_context', 'standard_rag', 'history_align', 'no_future']",
+                    help="Context-concat fusion layout: ['in_context', 'standard_rag', 'history_align', 'no_future']",
+                ),
+            ),
+            dict(
+                name="concat_scheme",
+                kwargs=dict(
+                    type=str,
+                    default=None,
+                    help="Deprecated alias for fusion_layout.",
                 ),
             ),
             dict(
@@ -294,7 +324,7 @@ def _add_model_specific_arguments(parser):
                 kwargs=dict(
                     type=str,
                     default="none",
-                    help="Normalization on concatenated inputs for ConcatRetrievalRA: ['none', 'local_revin', 'global_revin']",
+                    help="Normalization on concatenated inputs for RetrievalAugmentedForecaster: ['none', 'local_revin', 'global_revin']",
                 ),
             ),
             dict(
@@ -302,7 +332,7 @@ def _add_model_specific_arguments(parser):
                 kwargs=dict(
                     type=int,
                     default=128,
-                    help="Hidden dimension for ConcatRetrievalRA",
+                    help="Hidden dimension for RetrievalAugmentedForecaster",
                 ),
             ),
             dict(
@@ -310,40 +340,42 @@ def _add_model_specific_arguments(parser):
                 kwargs=dict(
                     type=float,
                     default=1e-6,
-                    help="Epsilon for normalization in ConcatRetrievalRA",
+                    help="Epsilon for normalization in RetrievalAugmentedForecaster",
                 ),
             ),
             dict(
                 name="embedding_model",
                 kwargs=dict(
                     default=None,
-                    help="Embedding model config dict forwarded to RetrievalBuilderV2/embedding_model_factory",
+                    help="Embedding model config dict forwarded to the timestamp-causal RetrievalBuilder/embedding_model_factory",
                 ),
             ),
             dict(
                 name="retriever_impl",
                 kwargs=dict(
                     type=str,
-                    default="faiss_v2",
+                    default="faiss_v4",
                     choices=[
-                        "faiss",
-                        "faiss_v2",
-                        "v2",
-                        "faiss_v3",
-                        "v3",
                         "faiss_v4",
                         "v4",
                     ],
-                    help="Retrieval backend used by ConcatRetrievalRA",
+                    help="Timestamp-causal retrieval backend used by RetrievalAugmentedForecaster",
+                ),
+            ),
+            dict(
+                name="retriever_index_params",
+                kwargs=dict(
+                    default=None,
+                    help="FAISS v4 index params dict; timestamp causality keeps strict_timestamp_filter enabled by default",
                 ),
             ),
             dict(
                 name="retrieval_builder_impl",
                 kwargs=dict(
                     type=str,
-                    default="auto",
-                    choices=["auto", "v2", "v3"],
-                    help="Retrieval builder selector for ConcatRetrievalRA: auto (recommended), v2, or v3",
+                    default="timestamp_causal",
+                    choices=["timestamp_causal", "v3"],
+                    help="Retrieval builder selector for RetrievalAugmentedForecaster; timestamp_causal is the canonical v3 builder",
                 ),
             ),
             dict(
@@ -367,7 +399,7 @@ def _add_model_specific_arguments(parser):
                     type=str,
                     default="original",
                     choices=["original", "difficulty-hard-gate", "difficulty-soft-gate"],
-                    help="Difficulty gating mode for ConcatRetrievalRA",
+                    help="Difficulty gating mode for RetrievalAugmentedForecaster",
                 ),
             ),
             dict(
@@ -375,7 +407,7 @@ def _add_model_specific_arguments(parser):
                 kwargs=dict(
                     type=str,
                     default=None,
-                    help="Directory for difficulty results in ConcatRetrievalRA",
+                    help="Directory for difficulty results in RetrievalAugmentedForecaster",
                 ),
             ),
             dict(
@@ -383,7 +415,7 @@ def _add_model_specific_arguments(parser):
                 kwargs=dict(
                     type=float,
                     default=0.0,
-                    help="Default difficulty value for ConcatRetrievalRA",
+                    help="Default difficulty value for RetrievalAugmentedForecaster",
                 ),
             ),
             dict(
@@ -391,7 +423,7 @@ def _add_model_specific_arguments(parser):
                 kwargs=dict(
                     type=float,
                     default=0.7,
-                    help="Hard gate threshold for ConcatRetrievalRA",
+                    help="Hard gate threshold for RetrievalAugmentedForecaster",
                 ),
             ),
             dict(
@@ -399,7 +431,7 @@ def _add_model_specific_arguments(parser):
                 kwargs=dict(
                     type=float,
                     default=0.0,
-                    help="Hard gate low scale for ConcatRetrievalRA",
+                    help="Hard gate low scale for RetrievalAugmentedForecaster",
                 ),
             ),
             dict(
@@ -407,7 +439,7 @@ def _add_model_specific_arguments(parser):
                 kwargs=dict(
                     type=float,
                     default=1.0,
-                    help="Hard gate high scale for ConcatRetrievalRA",
+                    help="Hard gate high scale for RetrievalAugmentedForecaster",
                 ),
             ),
             dict(
@@ -415,7 +447,7 @@ def _add_model_specific_arguments(parser):
                 kwargs=dict(
                     type=int,
                     default=16,
-                    help="Soft gate hidden dimension for ConcatRetrievalRA",
+                    help="Soft gate hidden dimension for RetrievalAugmentedForecaster",
                 ),
             ),
             dict(
@@ -423,7 +455,7 @@ def _add_model_specific_arguments(parser):
                 kwargs=dict(
                     type=str,
                     default="difficulty_normalized",
-                    help="File suffix for difficulty results in ConcatRetrievalRA",
+                    help="File suffix for difficulty results in RetrievalAugmentedForecaster",
                 ),
             ),
             dict(
@@ -556,22 +588,6 @@ def _add_model_specific_arguments(parser):
                     type=int,
                     default=2,
                     help="Number of mixer blocks (layers) used by TSMixer backbone",
-                ),
-            ),
-        ],
-    )
-
-    # ConcatRA参数组
-    register_group(
-        "ConcatGateRA",
-        "concatgatera",
-        [
-            dict(
-                name="random_gate_prob",
-                kwargs=dict(
-                    type=float,
-                    default=0.5,
-                    help="Probability of injecting retrieved neighbors during training for ConcatGateRA",
                 ),
             ),
         ],
@@ -770,8 +786,7 @@ def build_arg_parser(add_help=True):
             "PatchTST",
             "SegRNN",
             "TSMixer",
-            "ConcatRetrievalRA",
-            "ConcatGateRA",
+            "RetrievalAugmentedForecaster",
         ],
         help="model name",
     )
@@ -815,7 +830,7 @@ def build_arg_parser(add_help=True):
     parser.add_argument(
         "--log_root",
         type=str,
-        default="./logs",
+        default="./outputs/runs",
         help="root directory for experiment logs and checkpoints",
     )
     parser.add_argument(
@@ -838,7 +853,7 @@ def build_arg_parser(add_help=True):
     # --- Shared model IO dimensions ---
     parser.add_argument("--enc_in", type=int, default=7, help="encoder input size")
 
-    # --- Retrieval shared knobs used by ConcatRetrievalRA / ConcatGateRA ---
+    # --- Retrieval shared knobs used by RetrievalAugmentedForecaster ---
     parser.add_argument(
         "--normalize_embeddings",
         type=bool,
@@ -862,6 +877,13 @@ def build_arg_parser(add_help=True):
         type=str,
         default="./cache/retrieval",
         help="directory to store retrieval caches and indices",
+    )
+    parser.add_argument(
+        "--retrieval_cache_payload",
+        type=str,
+        default="minimal",
+        choices=["minimal", "analysis"],
+        help="Retrieval cache payload: minimal for training, analysis for neighbor inspection/full split tensors",
     )
 
     # --- Optimization / training loop ---

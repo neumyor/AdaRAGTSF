@@ -17,7 +17,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 print(PROJECT_ROOT)
 
-from retrieval.retrieval_builder_v2 import RetrievalBuilder
+from retrieval.retrieval_builder_v3 import RetrievalBuilder
 from tools.data_io_utils import load_prediction_bundle
 from tools.difficulty_utils import (
     align_records_with_channel_difficulty,
@@ -59,7 +59,7 @@ def build_weather_args(batch_size: int, num_workers: int) -> Dict[str, Any]:
         "batch_size": batch_size,
         "augmentation_ratio": 0.0,
         "num_workers": num_workers,
-        "log_root": os.path.join(PROJECT_ROOT, "logs", "PhaseFormerRun"),
+        "log_root": os.path.join(PROJECT_ROOT, "outputs", "runs", "PhaseFormerRun"),
         "inverse": False,
         "enc_in": 21,
         "dec_in": 21,
@@ -83,7 +83,7 @@ def build_electricity_top30_args(batch_size: int, num_workers: int) -> Dict[str,
         "batch_size": batch_size,
         "augmentation_ratio": 0.0,
         "num_workers": num_workers,
-        "log_root": os.path.join(PROJECT_ROOT, "logs", "PhaseFormerRun"),
+        "log_root": os.path.join(PROJECT_ROOT, "outputs", "runs", "PhaseFormerRun"),
         "inverse": False,
         "enc_in": 30,
         "dec_in": 30,
@@ -108,7 +108,7 @@ def build_traffic_top30_args(batch_size: int, num_workers: int) -> Dict[str, Any
         "batch_size": batch_size,
         "augmentation_ratio": 0.0,
         "num_workers": num_workers,
-        "log_root": os.path.join(PROJECT_ROOT, "logs", "PhaseFormerRun"),
+        "log_root": os.path.join(PROJECT_ROOT, "outputs", "runs", "PhaseFormerRun"),
         "inverse": False,
         "enc_in": 30,
         "dec_in": 30,
@@ -133,7 +133,7 @@ def build_ettm1_args(batch_size: int, num_workers: int) -> Dict[str, Any]:
         "batch_size": batch_size,
         "augmentation_ratio": 0.0,
         "num_workers": num_workers,
-        "log_root": os.path.join(PROJECT_ROOT, "logs", "PhaseFormerRun"),
+        "log_root": os.path.join(PROJECT_ROOT, "outputs", "runs", "PhaseFormerRun"),
         "inverse": False,
         "enc_in": 7,
         "dec_in": 7,
@@ -157,7 +157,7 @@ def _sanitize_signature_component(value: Any) -> str:
     return text.replace("/", "_").replace("\\", "_").replace(".csv", "")
 
 
-def build_posembra_style_signature(data_args: Dict[str, Any], args: edict) -> str:
+def build_retrieval_signature(data_args: Dict[str, Any], args: edict) -> str:
     dataset_piece = data_args.get("data_path") or data_args.get("data") or getattr(args, "dataset", "dataset")
     dataset_piece = _sanitize_signature_component(dataset_piece)
 
@@ -201,6 +201,13 @@ def build_builder_config(signature: str,
         "topk": int(topk),
         "kb_stride": int(kb_stride),
         "retrieval_target": "values",
+        "retriever_impl": "faiss_v4",
+        "cache_payload": "analysis",
+        "retriever_index_params": {
+            "index": "flat",
+            "strict_history_only": False,
+            "strict_timestamp_filter": True,
+        },
         "normalize_embeddings": False,
         "embedding_model": embedding_model_cfg,
     }
@@ -292,7 +299,7 @@ def get_retrieval_builder(config: Optional[Dict[str, Any]] = None):
             "split": "train",
         }
 
-    signature = build_posembra_style_signature(data_args, args)
+    signature = build_retrieval_signature(data_args, args)
     builder_config = build_builder_config(
         signature=signature,
         cache_dir=args.cache_dir,
@@ -303,7 +310,7 @@ def get_retrieval_builder(config: Optional[Dict[str, Any]] = None):
     )
 
     print("Building retrieval caches (reuse if available)...")
-    builder = build_retrieval_builder(builder_config, model=None, version="v2")
+    builder = build_retrieval_builder(builder_config, model=None, version="timestamp_causal")
     ensure_built(builder, (train_set, val_set, test_set))
 
     return builder, train_set, val_set, test_set

@@ -1,0 +1,104 @@
+experiment:
+  task_name: long_term_forecast
+  is_training: 1
+  model_id: weather_raf_phaseformer_context_concat_192_96
+  des: retrieval_aug_context_concat
+  model: RetrievalAugmentedForecaster
+  itr: 1
+  seed: 2026
+  use_dtw: false
+
+logging:
+  log_root: ./outputs/runs
+  log_dir: ""
+
+checkpoint:
+  init_checkpoint: ""
+  eval_checkpoint: ""
+
+data:
+  data: custom
+  root_path: ./data/weather/
+  data_path: weather.csv
+  features: M
+  target: OT
+  freq: h
+  embed: timeF
+  channel_limit: -1
+
+window:
+  seq_len: 192
+  label_len: 96
+  pred_len: 96
+  inverse: false
+
+training:
+  train_epochs: 10
+  batch_size: 32
+  learning_rate: 0.001
+  loss: MSE
+  lradj: none
+  use_amp: false
+  num_workers: 8
+
+device:
+  use_gpu: true
+  gpu: 0
+  gpu_auto: false
+  use_multi_gpu: false
+  devices: "0"
+
+retrieval:
+  normalize_embeddings: false
+  kb_stride: 4
+  max_encode_batch: 2048
+  retrieval_cache_dir: ./cache/retrieval
+  retrieval_cache_payload: minimal
+
+model:
+  name: RetrievalAugmentedForecaster
+  params:
+    enc_in: 21
+  backbone:
+    model_class: PhaseFormer
+    params:
+      enc_in: 21
+      latent_dim: 128
+      phase_layers: 1
+      phase_encoder_hidden: 16
+      predictor_hidden: 32
+      phase_num_routers: 4
+      phase_attn_heads: 4
+      period_len: 24
+      phase_attn_dropout: 0.1
+      phase_attn_use_relpos: true
+      phase_attn_window: null
+      phase_attention_dim: null
+      phase_use_pos_embed: true
+      phase_pos_dropout: 0.0
+      phase_encoder_use_mlp: false
+      phase_encoder_dropout: 0.0
+      predictor_use_mlp: false
+      predictor_dropout: 0.0
+      use_revin: false
+      revin_affine: false
+      revin_eps: 1.0e-5
+  retrieval_aug:
+    retrieval_aug_method: context_concat
+    fusion_layout: in_context
+    concat_norm_mode: none
+    hidden_dim: 128
+    retriever_impl: faiss_v4
+    retrieval_builder_impl: timestamp_causal
+    retriever_index_params:
+      index: flat
+      strict_history_only: false
+      strict_timestamp_filter: true
+    embedding_model:
+      type: tail_focus
+      keep_steps: 32
+  gate:
+    difficulty_mode: original
+    difficulty_results_dir: ""
+    difficulty_file_suffix: error_difficulty
+    difficulty_dataset_label: weather

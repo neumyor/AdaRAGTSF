@@ -35,8 +35,8 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--exp-a-dir", required=True, help="Result directory for experiment A (treated as primary).")
     parser.add_argument("--exp-b-dir", required=True, help="Result directory for experiment B (treated as baseline).")
-    parser.add_argument("--exp-a-label", default=None, help="Optional label for experiment A in logs/plots.")
-    parser.add_argument("--exp-b-label", default=None, help="Optional label for experiment B in logs/plots.")
+    parser.add_argument("--exp-a-label", default=None, help="Optional label for experiment A in output plots.")
+    parser.add_argument("--exp-b-label", default=None, help="Optional label for experiment B in output plots.")
     parser.add_argument("--difficulty-path", required=True, help="NPY/NPZ file containing sample difficulty scores.")
     parser.add_argument(
         "--metric",
@@ -46,7 +46,7 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--output-dir",
-        default="logs/retrieval_analysis",
+        default="outputs/retrieval_analysis",
         help="Directory where plot artifacts will be written.",
     )
     parser.add_argument(

@@ -34,7 +34,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--experiment_path",
         required=True,
-        help="Experiment directory (or checkpoint path) under logs/.",
+        help="Experiment directory (or checkpoint path) under outputs/.",
     )
     parser.add_argument(
         "--ckpt_filename",
@@ -72,8 +72,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output_dir",
         type=Path,
-        default=Path("logs/difficulty"),
-        help="Directory to store generated difficulty files (default: logs/difficulty).",
+        default=Path("outputs/difficulty"),
+        help="Directory to store generated difficulty files (default: outputs/difficulty).",
     )
     return parser.parse_args()
 

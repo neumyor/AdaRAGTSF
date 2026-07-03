@@ -45,7 +45,7 @@ def resolve_experiment_and_checkpoint(
 
     Args:
         exp_dir_or_ckpt: Either the experiment directory (e.g. the folder
-            inside `logs/`) or a direct path to the checkpoint file.
+            inside `outputs/`) or a direct path to the checkpoint file.
         ckpt_filename: Name of the checkpoint file to look for when only the
             directory is provided.
 
@@ -203,7 +203,7 @@ def load_model_from_experiment(
     This combines checkpoint discovery, metadata reconstruction, model
     instantiation, and weight loading into a single call so that higher-level
     scripts only need to supply a path like
-    ``logs/.../long_term_forecast_xxx``.
+    ``outputs/.../long_term_forecast_xxx``.
 
     Args:
         exp_dir_or_ckpt: Experiment directory or checkpoint path.

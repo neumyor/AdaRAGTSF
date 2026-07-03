@@ -39,7 +39,7 @@ def parse_cli_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--experiment_path",
         required=True,
-        help="Experiment directory (or direct checkpoint path) under logs/",
+        help="Experiment directory (or direct checkpoint path) under outputs/",
     )
     parser.add_argument(
         "--ckpt_filename",

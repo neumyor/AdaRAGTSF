@@ -1,0 +1,100 @@
+# Config Guide
+
+Tracked configs are representative protocols, not experiment sweep archives.
+Temporary sweeps belong under `outputs/` or another ignored run directory.
+
+## Layout
+
+```text
+configs/
+├── baselines/
+│   └── <dataset>_<backbone>_<seq>_<pred>.yaml
+└── retrieval_aug/
+    └── <dataset>_<backbone>_<method>_<seq>_<pred>.yaml
+```
+
+Examples:
+
+- `configs/baselines/weather_phaseformer_192_96.yaml`
+- `configs/retrieval_aug/weather_phaseformer_context_concat_192_96.yaml`
+- `configs/retrieval_aug/weather_patchtst_context_concat_192_96.yaml`
+
+## Model Separation
+
+Baseline configs use a backbone directly:
+
+```yaml
+model:
+  name: PhaseFormer
+  params:
+    enc_in: 21
+```
+
+Retrieval-augmented configs use a single adapter model and declare the backbone
+inside `model.backbone`:
+
+```yaml
+model:
+  name: RetrievalAugmentedForecaster
+  backbone:
+    model_class: PhaseFormer
+    params:
+      enc_in: 21
+  retrieval_aug:
+    retrieval_aug_method: context_concat
+    fusion_layout: in_context
+    retriever_impl: faiss_v4
+    retrieval_builder_impl: timestamp_causal
+  gate:
+    difficulty_mode: original
+```
+
+Retrieval configs should keep training caches compact unless an analysis tool
+explicitly needs full split tensors:
+
+```yaml
+retrieval:
+  retrieval_cache_payload: minimal  # use analysis only for neighbor inspection tools
+```
+
+This keeps the combinatorics explicit: the same retrieval augmentation method can
+wrap different backbones, and the same backbone can be evaluated with or without
+retrieval augmentation.
+
+## YAML Sections
+
+`run.py` flattens these top-level sections:
+
+- `experiment`
+- `logging`
+- `checkpoint`
+- `data`
+- `window`
+- `training`
+- `device`
+- `retrieval`
+- `augmentation`
+- `model`
+- `args`
+
+Inside `model`, `run.py` understands:
+
+- `model.name`
+- `model.params`
+- `model.backbone.model_class`
+- `model.backbone.params`
+- `model.retrieval_aug`
+- `model.fusion`
+- `model.gate`
+
+## Comparability Checklist
+
+Before comparing baseline and retrieval-augmented runs, verify:
+
+- same dataset and split
+- same `seq_len`, `label_len`, `pred_len`
+- same selected channels
+- compatible backbone hyperparameters
+- same difficulty file when difficulty gating is enabled
+- same timestamp-causal retrieval backend settings and embedding model when comparing retrieval variants
+- same metric calculation script

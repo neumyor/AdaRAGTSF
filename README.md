@@ -1,197 +1,389 @@
 # RAFLib
 
-RAFLib 是一个面向**时间序列预测**的研究型代码库，核心方向是：
+RAFLib 是一个研究型时间序列预测项目，核心问题是：
 
-- 多种预测骨干模型（PhaseFormer / PatchTST / SegRNN / TSMixer）
-- 检索增强预测（ConcatRetrievalRA / ConcatGateRA）
-- 难样本分析与难度感知训练（difficulty pipeline）
-- 基于 YAML 的统一实验配置与复现实验流程
+**检索增强什么时候能改善难样本上的预测效果？**
 
-> ⚠️ 说明：本 README 已按当前仓库实际结构重写，不再使用旧的 RAFT 项目模板描述。
+本项目比较同一数据集、同一预测窗口、同一通道选择、同一评估 split 下的
+backbone baseline 和检索增强版本。评估重点不只是整体 MAE/MSE，也包括
+top10/top20/top30/top40/top50 等高难度样本桶上的表现。
 
----
+## 项目包含什么
 
-## 1. 当前仓库能力概览
+当前模型组织方式：
 
-### 已支持模型（`run.py --model`）
+- `models/`：只放预测 backbone，包括 `PhaseFormer`、`PatchTST`、`SegRNN`、`TSMixer`
+- `retrieval_aug/`：放检索增强预测适配器，目前主入口是 `RetrievalAugmentedForecaster`
+- `retrieval/`：放检索构建器、embedding 工厂、FAISS/memory 检索后端
+- `tools/`：放难度生成、难样本分析、实验结果对比等 CLI 工具
+- `configs/`：只保留有代表性的实验协议配置，不保存大规模 sweep 配置
 
-- `PhaseFormer`
-- `PatchTST`
-- `SegRNN`
-- `TSMixer`
-- `ConcatRetrievalRA`
-- `ConcatGateRA`
+重要设计原则：检索增强方法不是 backbone。检索增强实验应声明“适配器 + 内部
+backbone”：
 
-### 关键机制
+```yaml
+model:
+  name: RetrievalAugmentedForecaster
+  backbone:
+    model_class: PhaseFormer
+```
 
-- **检索增强**：从历史窗口构建 retrieval cache，检索相似样本辅助预测
-- **可插拔骨干**：检索增强模型可挂接不同 backbone
-- **难度估计**：支持基于误差的 difficulty 文件与 hard-gate / soft-gate 等策略
-- **统一配置**：通过 YAML 分区（experiment/data/model/training/...）驱动训练与测试
+这样可以清楚表达：同一个 backbone 可以单独训练，也可以被检索增强方法包裹；
+同一个检索增强方法也可以搭配不同 backbone。
 
----
-
-## 2. 项目结构
+## 目录结构
 
 ```text
 RAFLib/
-├── configs/                 # YAML 实验配置
-├── contracts/               # 协议与抽象定义
-├── data/                    # 数据集（本地）
-├── data_provider/           # 数据加载与切分
-├── exp/                     # 训练/测试实验入口实现
-├── layers/                  # 网络层模块
-├── models/                  # 模型实现
-├── retrieval/               # 检索构建与实现
-├── scripts/                 # 批量实验与分析脚本
-├── tools/                   # 分析工具与复用函数
-├── run.py                   # 主入口（YAML 驱动）
-├── requirements.txt
-└── result_long_term_forecast.txt
+├── run.py                  # YAML 驱动的训练/评估入口
+├── configs/                # 代表性配置，不是 sweep 归档
+│   ├── baselines/
+│   └── retrieval_aug/
+├── data_provider/          # 数据加载
+├── exp/                    # 训练、验证、测试循环
+├── models/                 # 预测 backbone
+├── retrieval_aug/          # 检索增强预测适配器
+├── retrieval/              # 检索构建器、embedding、FAISS/memory 后端
+├── tools/                  # 难度与分析工具
+├── scripts/                # 稳定的小型命令封装
+├── docs/                   # 设计与流程文档
+├── reports/                # 人工整理的研究结论
+└── outputs/                # 本地生成产物，git 忽略
 ```
 
----
+相关文档：
 
-## 3. 环境安装
+- `configs/README.md`：配置目录和命名规则
+- `scripts/README.md`：脚本封装约定
+- `tools/README_TOOLS.md`：分析工具说明
+- `AGENT.md`：后续 coding agent 维护规则
 
-建议使用 Python 3.10+（3.9 亦可，按依赖兼容情况调整）。
+## 环境安装
+
+本项目优先使用 `uv` 管理环境。推荐 Python 3.10+。
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -U pip
-pip install -r requirements.txt
+cd /home/wangjing/RAFLib
+uv venv
+uv pip install -r requirements.txt
 ```
 
-### PyTorch 说明
-
-`requirements.txt` 当前使用：
-
-- `torch==2.4.1`
-- `torchvision==0.19.1`
-- `torchaudio==2.4.1`
-
-并默认使用 `cu121` 源。若你的 CUDA 版本不同，请按实际环境修改安装源或版本。
-
----
-
-## 4. 快速开始
-
-> 本仓库的 `run.py` 采用 **YAML 配置启动**，必须传 `--config`。
-
-### 4.1 训练 PhaseFormer（weather 示例）
+之后通过 `uv run` 执行命令：
 
 ```bash
-python3 run.py --config configs/weather_phaseformer_192_96.yaml
+uv run pytest
+uv run python run.py --config configs/baselines/weather_phaseformer_192_96.yaml
 ```
 
-### 4.2 训练 ConcatRetrievalRA（weather 示例）
+环境注意事项：
+
+- `requirements.txt` 固定了 PyTorch `2.4.1`，并以 CUDA 12.1 wheel 为默认目标。
+- 如果机器 CUDA 版本不同，请先安装匹配的 PyTorch wheel，或调整 `requirements.txt`
+  中的 PyTorch 安装源。
+- 如果没有可用 GPU，在 YAML 中设置 `device.use_gpu: false`。
+- 很多单元测试不需要 FAISS，但检索增强实验需要与所选 `retriever_impl` 兼容的
+  FAISS 环境。
+- 不要提交 `.venv/`、`outputs/`、`cache/`、checkpoint、`.npy`、`.npz`、
+  `.pt`、`.pth` 等本地生成文件。
+
+## 数据准备
+
+当前示例配置默认使用 Weather 数据：
+
+```text
+data/weather/weather.csv
+```
+
+对应 YAML 字段：
+
+```yaml
+data:
+  data: custom
+  root_path: ./data/weather/
+  data_path: weather.csv
+  features: M
+  target: OT
+  freq: h
+  channel_limit: -1
+```
+
+其中 `features: M` 表示多变量预测，`channel_limit: -1` 表示使用全部加载通道。
+
+## 完整实验流程
+
+标准流程分为四步：
+
+1. 训练 backbone baseline。
+2. 用 baseline 的预测误差生成样本难度文件。
+3. 训练对应的检索增强模型。
+4. 按难度桶比较 baseline 和检索增强模型。
+
+### 1. 训练 Baseline
 
 ```bash
-python3 run.py --config configs/weather_concatretrievalra_phaseformer_192_96.yaml
+uv run python run.py \
+  --config configs/baselines/weather_phaseformer_192_96.yaml
 ```
 
-### 4.3 评估模式（只测试）
+该示例会训练 Weather 数据集上的 `PhaseFormer` baseline。主要参数由 YAML 控制：
 
-在 YAML 中设置：
+```yaml
+experiment:
+  model: PhaseFormer
+  model_id: weather_phaseformer_192_96
+  des: baseline
 
-- `experiment.is_training: 0`
-- `checkpoint.eval_checkpoint: <checkpoint路径>`
+window:
+  seq_len: 192
+  label_len: 96
+  pred_len: 96
 
-然后执行：
+training:
+  train_epochs: 10
+  batch_size: 32
+  learning_rate: 0.001
+  loss: MSE
+```
+
+默认输出目录：
+
+```text
+outputs/runs/<setting>/
+├── checkpoints/checkpoint.pth
+├── log.txt
+└── results/
+    ├── test_metrics.npy
+    ├── test_pred.npy
+    ├── test_true.npy
+    ├── test_indices.npy
+    ├── val_*.npy
+    └── train_*.npy
+```
+
+`<setting>` 由 `run.py` 根据任务名、模型 id、模型名、数据集、实验描述、
+features、窗口长度和 run index 自动生成。
+
+### 2. 生成难度文件
+
+用 baseline checkpoint 生成每个样本的难度：
 
 ```bash
-python3 run.py --config <your_eval_config.yaml>
+uv run python tools/generate_difficulty.py \
+  --config configs/baselines/weather_phaseformer_192_96.yaml \
+  --checkpoint outputs/runs/<baseline-setting>/checkpoints/checkpoint.pth \
+  --dataset weather \
+  --output-dir outputs/difficulty \
+  --metric mae
 ```
 
----
+输出文件：
 
-## 5. 数据准备
+```text
+outputs/difficulty/weather_train_error_difficulty.npy
+outputs/difficulty/weather_val_error_difficulty.npy
+outputs/difficulty/weather_test_error_difficulty.npy
+outputs/difficulty/weather_train_error_channel_difficulty.npz
+outputs/difficulty/weather_val_error_channel_difficulty.npz
+outputs/difficulty/weather_test_error_channel_difficulty.npz
+```
 
-仓库中已包含多个常见数据文件（如 `data/weather/weather.csv`, `data/ETT/*.csv` 等）。
+`*_error_difficulty.npy` 是两列数组：
 
-若使用自定义数据，请在 YAML 的 `data` 区域设置：
+```text
+[sample_index, normalized_difficulty]
+```
 
-- `data`（如 `custom`）
-- `root_path`
-- `data_path`
-- `features` / `target` / `freq`
-
-参考：`configs/concatretrievalra_example.yaml`
-
----
-
-## 6. YAML 配置约定（核心字段）
-
-`run.py` 会将 YAML 拍平并映射到命令行参数，常见分区如下：
-
-- `experiment`: 任务类型、模型名、训练开关、随机种子等
-- `logging`: `log_root`, `log_dir`
-- `checkpoint`: `init_checkpoint`, `eval_checkpoint`
-- `data`: 数据集配置
-- `window`: `seq_len`, `label_len`, `pred_len`
-- `training`: epoch、batch size、lr、amp
-- `device`: GPU 选择策略
-- `retrieval`: cache 路径、embedding 归一化等
-- `augmentation`: 数据增强开关
-- `model`:
-  - `name`
-  - `params`
-  - （可选）`backbone.model_class` + `backbone.params`（用于检索增强模型）
-
----
-
-## 7. 输出与日志
-
-默认输出根目录为 `./logs`，通常包含：
-
-- `checkpoints/checkpoint.pth`
-- `results/*.npy`（预测、指标、索引、中间结果）
-- `log.txt`（训练日志）
-
-检索缓存默认在：
-
-- `./cache/retrieval`
-
----
-
-## 8. 常用脚本与分析工具
-
-- `scripts/`：批量实验、对比与 sweep
-- `tools/`：难度分析、邻居质量分析、embedding 评估、数据导出
-
-工具模块接口文档见：
-
-- `tools/README_TOOLS.md`
-
----
-
-## 9. 常见问题（FAQ）
-
-### Q1: 运行时报 `python: command not found`
-请使用：
+常用参数：
 
 ```bash
-python3 run.py --config ...
+--metric mae|mse
+--splits train val test
+--device cpu|cuda:0
+--batch-limit N
 ```
 
-### Q2: 如何指定 GPU？
-在 YAML 的 `device` 区域设置：
+### 3. 训练检索增强模型
 
-- `gpu_auto: false`
-- `gpu: 0`（或其他卡号）
+```bash
+uv run python run.py \
+  --config configs/retrieval_aug/weather_phaseformer_context_concat_192_96.yaml
+```
 
-### Q3: 如何减少磁盘占用？
-主要空间来自 `logs/` 和 `cache/`，可按实验阶段清理历史 `results/*.npy` 与旧 cache。
+检索增强配置使用 `RetrievalAugmentedForecaster`，并在 `model.backbone` 中声明
+内部 backbone：
 
----
+```yaml
+model:
+  name: RetrievalAugmentedForecaster
+  params:
+    enc_in: 21
+  backbone:
+    model_class: PhaseFormer
+    params:
+      enc_in: 21
+  retrieval_aug:
+    retrieval_aug_method: context_concat
+    fusion_layout: in_context
+    concat_norm_mode: none
+    retriever_impl: faiss_v4
+    retrieval_builder_impl: timestamp_causal
+    retriever_index_params:
+      index: flat
+      strict_history_only: false
+      strict_timestamp_filter: true
+    embedding_model:
+      type: tail_focus
+      keep_steps: 32
+  gate:
+    difficulty_mode: original
+```
 
-## 10. 许可证
+当前正式支持的检索增强方法：
 
-本项目采用 MIT 许可证，见 `LICENSE`。
+```text
+retrieval_aug_method: context_concat
+```
 
----
+`fusion_layout` 控制拼接顺序：
 
-## 11. 致谢
+```text
+in_context:    [邻居历史, 邻居未来, 当前历史]
+standard_rag:  [当前历史, 邻居历史, 邻居未来]
+history_align: [邻居历史, 当前历史, 邻居未来]
+no_future:     [邻居历史, 当前历史]
+```
 
-本仓库部分训练/数据流程继承并扩展自时间序列社区常用工程范式（如 Time-Series-Library 风格管线），并在此基础上加入检索增强与难度分析能力。
+`concat_norm_mode` 控制拼接上下文的归一化：
+
+```text
+none
+local_revin
+global_revin
+```
+
+如果要使用难度门控，可设置：
+
+```yaml
+model:
+  gate:
+    difficulty_mode: difficulty-hard-gate
+    difficulty_results_dir: outputs/difficulty
+    difficulty_file_suffix: error_difficulty
+    difficulty_dataset_label: weather
+```
+
+模型会查找类似下面的文件：
+
+```text
+outputs/difficulty/weather_train_error_difficulty.npy
+outputs/difficulty/weather_val_error_difficulty.npy
+outputs/difficulty/weather_test_error_difficulty.npy
+```
+
+### 4. 难样本分析
+
+baseline 和 retrieval run 都产生 `results/` 后，执行：
+
+```bash
+scripts/run_hard_sample_report.sh \
+  weather \
+  outputs/runs/<baseline-setting>/results \
+  outputs/runs/<retrieval-setting>/results \
+  outputs/difficulty/weather_test_error_difficulty.npy \
+  outputs/reports/weather_hard_samples.json \
+  10 20 30 40 50
+```
+
+该脚本会按照 baseline 生成的测试集难度文件排序，比较最难 top-k percent 样本上
+baseline 和检索增强模型的 MAE/MSE。
+
+## 只评估不训练
+
+如果只想加载 checkpoint 做测试，配置：
+
+```yaml
+experiment:
+  is_training: 0
+
+checkpoint:
+  eval_checkpoint: /absolute/or/relative/path/to/checkpoint.pth
+```
+
+然后运行：
+
+```bash
+uv run python run.py --config path/to/eval_config.yaml
+```
+
+如果想从已有 checkpoint 初始化后继续训练，配置：
+
+```yaml
+checkpoint:
+  init_checkpoint: /path/to/checkpoint.pth
+```
+
+## 缓存机制
+
+项目中主要有三类产物。
+
+### 训练输出
+
+训练会把 checkpoint、日志和预测结果写到 `outputs/runs/`。训练不会自动 resume；
+如果要从旧权重初始化，需要显式设置 `checkpoint.init_checkpoint`。
+
+### 检索缓存
+
+检索增强模型会在训练前自动构建检索缓存。缓存目录由 YAML 控制：
+
+```yaml
+retrieval:
+  retrieval_cache_dir: ./cache/retrieval
+  retrieval_cache_payload: minimal
+  kb_stride: 4
+  max_encode_batch: 2048
+  normalize_embeddings: false
+```
+
+`retrieval_cache_payload` 控制落盘内容：
+
+- `minimal`：默认训练/评估模式，只保存 train corpus、时间戳元数据和
+  train/validation/test 的预计算邻居索引。
+- `analysis`：额外保存完整 split 窗口张量，用于 `get_sample_with_neighbors()`
+  这类邻居检查工具；体积明显更大。
+
+如果所需缓存文件都存在，会直接复用。删除 `cache/retrieval/` 下对应文件即可
+强制重建。`minimal` 和 `analysis` 使用不同 cache namespace，避免训练缓存被
+分析工具误读。
+
+缓存签名包含核心检索字段，例如 `seq_len`、`pred_len`、通道数、`kb_stride`、
+`topk`、归一化模式、embedding 标识和检索后端。
+
+当前正式检索构建器是 timestamp-causal builder，也就是 `retrieval_builder_v3.py`。
+它通过 `FaissRetrievalV4` 的时间戳后过滤保证检索邻居满足
+`corpus_timestamp < query_timestamp`。旧的非 timestamp-causal builder 已不再是
+项目运行路径。
+
+一次合成数据回测中，`minimal` cache 相比 `analysis` cache 从 2.866MB 降到
+0.381MB，减少约 86.71%，加载时间从约 7.2ms 降到 0.7ms。实际收益会随
+split 长度、窗口长度、通道数和 `kb_stride` 改变。
+
+### 难度文件与分析报告
+
+难度生成和 hard-sample report 没有智能缓存机制。脚本会读取已有输入，并覆盖写出
+目标文件。
+
+## 测试与仓库卫生
+
+修改代码后至少运行：
+
+```bash
+uv run pytest
+git diff --check
+```
+
+测试应尽量保持 CPU 友好，不依赖完整训练流程。实验产生的 checkpoint、预测文件、
+检索缓存和报告草稿应放在 `outputs/` 或 `cache/` 等 git 忽略目录中。
+
+## License
+
+MIT. See [LICENSE](LICENSE).

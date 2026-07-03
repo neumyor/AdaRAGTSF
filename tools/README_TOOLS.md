@@ -1,3 +1,39 @@
+# Tools Guide
+
+The `tools/` directory supports the research workflow:
+
+```text
+baseline results -> difficulty file -> retrieval results -> hard-bucket analysis -> summary
+```
+
+Prefer adding reusable helpers to `*_utils.py` and keeping command-line scripts
+thin. One-off experiment scripts should still write machine-readable JSON/CSV so
+they can be summarized later.
+
+## Workflow Tools
+
+- `generate_difficulty.py`: builds error-based difficulty files from a baseline.
+- `hard_sample_topk_percent_analysis.py`: compares backbone vs retrieval on
+  top-percent hard-sample buckets.
+- `compare_sample_improvement.py`: sample-level improvement comparisons.
+- `compare_experiment_difficulty.py`: difficulty/improvement relationship checks.
+- `eval_embedding_models.py`: retrieval embedding comparisons.
+
+## Helper Modules
+
+- `data_io_utils.py`: load result bundles, args, checkpoints, and NumPy arrays.
+- `error_metrics_utils.py`: MAE/MSE/RMSE and error deltas.
+- `difficulty_utils.py`: difficulty normalization and index alignment.
+- `ranking_utils.py`: top-k and percentile ranking helpers.
+- `summary_utils.py`: JSON/CSV/table output helpers.
+- `plotting_utils.py`: plots for analysis artifacts.
+- `retrieval_loader_utils.py`: rebuild datasets and retrieval builders from
+  saved configs.
+- `experiment_loader.py`: locate and load experiment artifacts.
+
+The API reference below is kept for the modules that are commonly imported by
+analysis scripts.
+
 # Tools Module Reference
 
 Centralized documentation for the reusable helper packages under `tools/`. Each section describes a functional group, the module path, and every public API with parameter details.
@@ -66,9 +102,9 @@ Converts a dict to an argparse-like namespace, asserting required dataset keys e
 Rebuilds `(dataset, dataloader)` using `data_provider` from saved args.
 - **Parameters**: `args_dict`: dataset argument dictionary; `split`: `'train'|'val'|'test'`.
 
-### `build_retrieval_builder(builder_config, model, version='v2')`
-Instantiates a retrieval builder (legacy or v2) from config + model.
-- **Parameters**: `builder_config`: config dict; `model`: encoder module; `version`: `'v1'|'v2'`.
+### `build_retrieval_builder(builder_config, model, version='timestamp_causal')`
+Instantiates the canonical timestamp-causal retrieval builder from config + model.
+- **Parameters**: `builder_config`: config dict; `model`: encoder module; `version`: `'timestamp_causal'|'v3'`.
 
 ### `ensure_built(builder, datasets)`
 Calls `build_if_needed` on the provided builder with `(train, val, test)` datasets.
