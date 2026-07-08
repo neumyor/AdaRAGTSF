@@ -195,3 +195,38 @@ The gap is dataset-dependent:
 Therefore, the deployable TS-Hardness selector captures the qualitative pattern
 that retrieval is more useful on hard regions, but it does not yet reproduce the
 oracle hard-bucket gain magnitude reliably.
+
+## Improvement 1: Learned Calibration Selectors
+
+The first improvement replaces fixed TS-Hardness weights with lightweight
+validation-calibrated selectors implemented in
+`tools/learn_hardness_selectors.py`.
+
+The tool trains on validation-set outcomes and exports these test-set selectors:
+
+- `learned_error_ridge`: predicts baseline error.
+- `learned_gain_ridge`: predicts retrieval gain directly.
+- `learned_gain_positive`: predicts whether retrieval improves a sample.
+- `learned_error_gain_blend`: blends predicted error and predicted gain.
+- `learned_benefit_blend`: blends predicted error, gain, and gain probability.
+
+Top-10 MAE gain gap to oracle:
+
+| Dataset | Best learned/fixed selector | Best selector MAE imp. | Oracle MAE imp. | Gap | Original TS-Hardness gap |
+|---|---:|---:|---:|---:|---:|
+| Weather | learned_error_ridge | 4.453 | 4.450 | 0.003 | 0.418 |
+| ETTh1 | raw_local_risk | 8.406 | 9.052 | 0.645 | 3.874 |
+| ETTm1 | ts_local_risk | 1.244 | 3.413 | 2.169 | 2.823 |
+
+Findings:
+
+- Learned calibration is very effective on Weather: top-10 MAE gain almost
+  exactly matches oracle.
+- ETTh1 is best served by the simpler `raw_local_risk` selector, not by the
+  learned ridge/gain models.
+- ETTm1 improves slightly by using `ts_local_risk`, but the gap to oracle
+  remains large.
+
+This means learned calibration is useful, but not robust enough by itself. A
+second-stage policy is needed to choose among fixed and learned selectors using
+calibration evidence.
