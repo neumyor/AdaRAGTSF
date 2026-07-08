@@ -1,0 +1,89 @@
+experiment:
+  task_name: long_term_forecast
+  is_training: 1
+  model_id: resources_ettm1_raf_tsmixer_context_concat_96_24
+  des: tsh_validation_retrieval_aug
+  model: RetrievalAugmentedForecaster
+  itr: 1
+  seed: 2026
+  use_dtw: false
+
+logging:
+  log_root: ./outputs/runs
+  log_dir: ""
+
+checkpoint:
+  init_checkpoint: ""
+  eval_checkpoint: ""
+
+data:
+  data: ETTm1
+  root_path: ./resources/all_datasets/ETT/
+  data_path: ETTm1.csv
+  features: M
+  target: OT
+  freq: t
+  embed: timeF
+  channel_limit: -1
+
+window:
+  seq_len: 96
+  label_len: 48
+  pred_len: 24
+  inverse: false
+
+training:
+  train_epochs: 1
+  batch_size: 256
+  learning_rate: 0.001
+  loss: MSE
+  lradj: none
+  use_amp: false
+  num_workers: 0
+
+device:
+  use_gpu: false
+  gpu: 0
+  gpu_auto: false
+  use_multi_gpu: false
+  devices: "0"
+
+retrieval:
+  normalize_embeddings: false
+  kb_stride: 16
+  max_encode_batch: 2048
+  retrieval_query_batch_size: 1024
+  precompute_engine: tensor_exact
+  tensor_exact_channel_batch_size: 4
+  retrieval_cache_dir: ./cache/retrieval
+  retrieval_cache_payload: minimal
+
+model:
+  name: RetrievalAugmentedForecaster
+  params:
+    enc_in: 7
+  backbone:
+    model_class: TSMixer
+    params:
+      enc_in: 7
+      d_model: 32
+      dropout: 0.1
+      e_layers: 1
+  retrieval_aug:
+    retrieval_aug_method: context_concat
+    fusion_layout: no_future
+    concat_norm_mode: none
+    hidden_dim: 32
+    retrieval_backend: faiss
+    retrieval_backend_params:
+      index: flat
+      strict_history_only: false
+      strict_timestamp_filter: true
+    embedding_model:
+      type: tail_focus
+      keep_steps: 24
+  gate:
+    difficulty_mode: original
+    difficulty_results_dir: ""
+    difficulty_file_suffix: error_difficulty
+    difficulty_dataset_label: ETTm1

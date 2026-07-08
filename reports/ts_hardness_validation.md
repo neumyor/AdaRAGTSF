@@ -1,0 +1,197 @@
+# TS-Hardness Validation
+
+This report records the first engineering validation of the model-specific
+time-series hardness estimator implemented in `tools/ts_hardness_utils.py`.
+
+## Protocol
+
+Target model:
+
+- `TSMixer`
+- `seq_len=96`, `pred_len=24`
+- 1 CPU training epoch
+- `M` multivariate forecasting
+
+Datasets are loaded from `resources/all_datasets`:
+
+- Weather: `resources/all_datasets/weather/weather.csv`
+- ETTh1: `resources/all_datasets/ETT/ETTh1.csv`
+- ETTm1: `resources/all_datasets/ETT/ETTm1.csv`
+
+The validation uses `train + val` prediction errors as model-specific reference
+losses and evaluates hardness scores on the test split. To keep exact nearest
+neighbor evaluation fast on CPU, the run uses at most 5,000 reference samples
+and 3,000 query samples.
+
+The oracle row is the true test prediction error and is included only as the
+upper bound for error-dependent difficulty.
+
+## Results
+
+| Dataset | Score | Spearman | Top10 AUROC | Top10 AUPRC | P@Top10 | TS score seconds |
+|---|---:|---:|---:|---:|---:|---:|
+| Weather | TS-Hardness | 0.3327 | 0.6512 | 0.1476 | 0.1567 | 1.669 |
+| Weather | TS local risk | 0.3377 | 0.6252 | 0.1448 | 0.1767 | 1.669 |
+| Weather | Raw local risk | 0.3278 | 0.6490 | 0.1848 | 0.2233 | 1.068 |
+| Weather | Oracle true error | 1.0000 | 1.0000 | 1.0000 | 1.0000 | - |
+| ETTh1 | TS-Hardness | 0.3934 | 0.6737 | 0.1902 | 0.3042 | 0.762 |
+| ETTh1 | TS local risk | 0.4288 | 0.6787 | 0.2117 | 0.3217 | 0.762 |
+| ETTh1 | Raw local risk | 0.4127 | 0.6570 | 0.1956 | 0.2517 | 0.336 |
+| ETTh1 | Oracle true error | 1.0000 | 1.0000 | 1.0000 | 1.0000 | - |
+| ETTm1 | TS-Hardness | 0.4771 | 0.7635 | 0.2553 | 0.3000 | 0.855 |
+| ETTm1 | TS local risk | 0.4867 | 0.7612 | 0.2566 | 0.2867 | 0.855 |
+| ETTm1 | Raw local risk | 0.4474 | 0.7434 | 0.2601 | 0.3100 | 0.452 |
+| ETTm1 | Oracle true error | 1.0000 | 1.0000 | 1.0000 | 1.0000 | - |
+
+Generated JSON artifacts:
+
+- `outputs/reports/ts_hardness_weather_tsmixer_96_24.json`
+- `outputs/reports/ts_hardness_etth1_tsmixer_96_24.json`
+- `outputs/reports/ts_hardness_ettm1_tsmixer_96_24.json`
+
+## Findings
+
+The proposed estimator is reasonable as a pre-error predictor: it has positive
+rank correlation with true model errors on all three datasets and identifies
+hard top-10% samples better than random.
+
+It is not a replacement for true error-derived difficulty. The gap to the oracle
+is large because the oracle directly uses the test labels and model predictions,
+while TS-Hardness estimates risk from historical neighborhoods only.
+
+The full composite score is not consistently better than local risk alone.
+`TS local risk` is stronger on ETTh1 and ETTm1; the final score can be diluted by
+novelty and inverse effective sample size when those components are weakly
+related to actual model error.
+
+Raw local risk remains a strong baseline. On Weather it gives better Top10
+precision than the composite score, which means the current ACF/frequency/trend
+weights are not universally beneficial. On ETTm1 the composite features improve
+Spearman and AUROC, but raw local risk still has comparable AUPRC/P@Top10.
+
+Speed is practical for sampled exact search. For 5,000 reference samples and up
+to 3,000 query samples, TS-Hardness scoring takes less than two seconds per
+dataset on CPU, excluding model training and result loading. Raw-only scoring is
+faster because the feature space is smaller.
+
+## Next Steps
+
+Use validation loss or out-of-fold losses as the reference target when available.
+The current quick validation uses train plus validation losses from a one-epoch
+model, so train losses can be optimistic.
+
+Tune component weights per dataset or learn them on a calibration split. A
+simple learned ranker over local risk, novelty, inverse effective sample size,
+and feature-specific distances is likely to outperform fixed weights.
+
+Add approximate nearest-neighbor indexing when evaluating full Weather/ETTm1 test
+sets with larger reference pools.
+
+## Retrieval-Gain Validation
+
+The more important question is whether the samples selected by TS-Hardness are
+the samples where retrieval augmentation is more useful. To test this, we train
+matching `RetrievalAugmentedForecaster + TSMixer` runs with `no_future` context
+concatenation and tensor-exact retrieval cache generation. Then we compare
+retrieval-vs-baseline gains on hard buckets selected by:
+
+- `TS-Hardness`
+- `TS local risk`
+- `Raw local risk`
+- `Oracle true error`
+
+The oracle selector uses baseline test prediction error and is therefore an
+upper-bound selector rather than a deployable method.
+
+Top-10% bucket results:
+
+| Dataset | Selector | MAE improvement % | MSE improvement % | Oracle top10 overlap |
+|---|---:|---:|---:|---:|
+| Weather | Overall test set | 1.897 | 1.296 | - |
+| Weather | TS-Hardness top10 | 4.032 | 6.126 | 0.157 |
+| Weather | TS local risk top10 | 4.724 | 7.378 | 0.177 |
+| Weather | Raw local risk top10 | 5.127 | 7.422 | 0.223 |
+| Weather | Oracle-error top10 | 4.450 | 3.579 | 1.000 |
+| ETTh1 | Overall test set | 5.727 | 16.137 | - |
+| ETTh1 | TS-Hardness top10 | 5.178 | 16.045 | 0.304 |
+| ETTh1 | TS local risk top10 | 5.672 | 15.831 | 0.322 |
+| ETTh1 | Raw local risk top10 | 8.406 | 22.362 | 0.252 |
+| ETTh1 | Oracle-error top10 | 9.052 | 20.213 | 1.000 |
+| ETTm1 | Overall test set | -1.513 | 1.620 | - |
+| ETTm1 | TS-Hardness top10 | 0.589 | 6.801 | 0.300 |
+| ETTm1 | TS local risk top10 | 1.244 | 6.811 | 0.287 |
+| ETTm1 | Raw local risk top10 | 0.225 | 4.310 | 0.310 |
+| ETTm1 | Oracle-error top10 | 3.413 | 7.595 | 1.000 |
+
+Generated retrieval-gain JSON artifacts:
+
+- `outputs/reports/retrieval_gain_by_hardness_weather_tsmixer_96_24.json`
+- `outputs/reports/retrieval_gain_by_hardness_etth1_tsmixer_96_24.json`
+- `outputs/reports/retrieval_gain_by_hardness_ettm1_tsmixer_96_24.json`
+
+### Retrieval-Gain Findings
+
+The direction is mostly consistent with oracle difficulty: hard buckets selected
+by TS-Hardness or local risk generally show stronger retrieval gains than the
+overall test set. This is clearest on Weather and ETTm1. On ETTm1, retrieval
+hurts overall MAE but improves MAE on the top-10% TS-Hardness bucket and oracle
+bucket, which supports the hypothesis that retrieval is more useful for hard
+regions even when aggregate metrics are mixed.
+
+The agreement is not exact. TS-Hardness top-10 overlap with oracle top-10 is
+only 0.157 on Weather, 0.304 on ETTh1, and 0.300 on ETTm1. That means it is
+finding a related but different hard set. The retrieval-gain conclusion is
+directionally aligned with oracle, but bucket-level gain estimates can differ
+substantially.
+
+Raw local risk is a very strong baseline. In these quick runs it often matches
+or beats the fixed-weight composite TS-Hardness score for retrieval-gain
+selection. This suggests the next version should learn or calibrate component
+weights instead of using fixed weights.
+
+The current evidence supports using TS-Hardness as a deployable proxy selector
+when labels/future errors are unavailable, but not as a drop-in replacement for
+oracle error-derived difficulty in scientific reporting.
+
+### Gain-Magnitude Gap vs. Oracle
+
+The key comparison is not only whether retrieval helps on selected hard buckets,
+but whether the estimated gain magnitude matches the oracle true-error hard
+bucket. The table below reports:
+
+```text
+delta = TS-Hardness bucket improvement - oracle true-error bucket improvement
+```
+
+Negative values mean TS-Hardness underestimates the retrieval gain observed on
+oracle hard samples.
+
+| Dataset | Top % | TS MAE imp. | Oracle MAE imp. | Delta MAE | TS MSE imp. | Oracle MSE imp. | Delta MSE | Oracle overlap |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Weather | 10 | 4.032 | 4.450 | -0.418 | 6.126 | 3.579 | +2.547 | 0.157 |
+| Weather | 20 | 4.794 | 4.550 | +0.244 | 5.597 | 3.124 | +2.473 | 0.305 |
+| Weather | 30 | 4.561 | 4.944 | -0.383 | 4.522 | 3.561 | +0.961 | 0.404 |
+| Weather | 50 | 3.605 | 4.321 | -0.716 | 3.545 | 2.934 | +0.612 | 0.603 |
+| ETTh1 | 10 | 5.178 | 9.052 | -3.874 | 16.045 | 20.213 | -4.168 | 0.304 |
+| ETTh1 | 20 | 5.738 | 9.197 | -3.459 | 17.057 | 20.851 | -3.794 | 0.357 |
+| ETTh1 | 30 | 6.579 | 8.700 | -2.122 | 17.942 | 20.354 | -2.413 | 0.459 |
+| ETTh1 | 50 | 6.995 | 8.029 | -1.035 | 18.469 | 19.698 | -1.228 | 0.647 |
+| ETTm1 | 10 | 0.589 | 3.413 | -2.823 | 6.801 | 7.595 | -0.794 | 0.300 |
+| ETTm1 | 20 | 0.108 | 2.478 | -2.369 | 5.304 | 6.711 | -1.407 | 0.435 |
+| ETTm1 | 30 | -0.147 | 1.644 | -1.791 | 4.297 | 5.622 | -1.325 | 0.540 |
+| ETTm1 | 50 | -0.360 | 0.677 | -1.037 | 3.755 | 4.165 | -0.410 | 0.674 |
+
+The gap is dataset-dependent:
+
+- Weather: MAE gain magnitude is close to oracle, usually within about 0.7
+  percentage points. MSE gain is actually larger on TS-Hardness buckets than on
+  oracle buckets in this quick run.
+- ETTh1: TS-Hardness consistently underestimates oracle MAE/MSE gains. The
+  top-10 MAE gap is about 3.9 percentage points.
+- ETTm1: TS-Hardness also underestimates oracle MAE gains. It still selects
+  buckets where MSE improves, but the MAE conclusion is much weaker than oracle,
+  especially for top-20 through top-50.
+
+Therefore, the deployable TS-Hardness selector captures the qualitative pattern
+that retrieval is more useful on hard regions, but it does not yet reproduce the
+oracle hard-bucket gain magnitude reliably.

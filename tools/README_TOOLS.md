@@ -18,6 +18,11 @@ they can be summarized later.
 - `compare_sample_improvement.py`: sample-level improvement comparisons.
 - `compare_experiment_difficulty.py`: difficulty/improvement relationship checks.
 - `eval_embedding_models.py`: retrieval embedding comparisons.
+- `evaluate_ts_hardness.py`: estimates model-specific time-series hardness from
+  structural neighbors and compares it with observed prediction-error difficulty.
+- `compare_retrieval_gain_by_hardness.py`: compares baseline vs retrieval
+  improvements on hard buckets selected by TS-Hardness, local risk, raw local
+  risk, and oracle prediction-error difficulty.
 
 ## Helper Modules
 
@@ -30,6 +35,8 @@ they can be summarized later.
 - `retrieval_loader_utils.py`: rebuild datasets and retrieval builders from
   saved configs.
 - `experiment_loader.py`: locate and load experiment artifacts.
+- `ts_hardness_utils.py`: raw/ACF/frequency/trend/statistical features, local
+  risk estimation, novelty/effective-support scoring, and hard-sample metrics.
 
 The API reference below is kept for the modules that are commonly imported by
 analysis scripts.

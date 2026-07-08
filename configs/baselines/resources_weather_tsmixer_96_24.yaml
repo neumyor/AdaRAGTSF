@@ -1,0 +1,57 @@
+experiment:
+  task_name: long_term_forecast
+  is_training: 1
+  model_id: resources_weather_tsmixer_96_24
+  des: tsh_validation
+  model: TSMixer
+  itr: 1
+  seed: 2026
+  use_dtw: false
+
+logging:
+  log_root: ./outputs/runs
+  log_dir: ""
+
+checkpoint:
+  init_checkpoint: ""
+  eval_checkpoint: ""
+
+data:
+  data: custom
+  root_path: ./resources/all_datasets/weather/
+  data_path: weather.csv
+  features: M
+  target: OT
+  freq: t
+  embed: timeF
+  channel_limit: -1
+
+window:
+  seq_len: 96
+  label_len: 48
+  pred_len: 24
+  inverse: false
+
+training:
+  train_epochs: 1
+  batch_size: 256
+  learning_rate: 0.001
+  loss: MSE
+  lradj: none
+  use_amp: false
+  num_workers: 0
+
+device:
+  use_gpu: false
+  gpu: 0
+  gpu_auto: false
+  use_multi_gpu: false
+  devices: "0"
+
+model:
+  name: TSMixer
+  params:
+    enc_in: 21
+    d_model: 32
+    dropout: 0.1
+    e_layers: 1

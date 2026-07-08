@@ -1,5 +1,6 @@
 # Custom
 data/
+resources/
 checkpoints/
 results/
 STD-MAE/
