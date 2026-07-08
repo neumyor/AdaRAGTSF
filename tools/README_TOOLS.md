@@ -23,6 +23,12 @@ they can be summarized later.
 - `compare_retrieval_gain_by_hardness.py`: compares baseline vs retrieval
   improvements on hard buckets selected by TS-Hardness, local risk, raw local
   risk, and oracle prediction-error difficulty.
+- `learn_hardness_selectors.py`: trains validation-calibrated error/gain
+  selectors and exports learned test-set hardness scores.
+- `calibrate_selector_policy.py`: chooses a selector per top-percent bucket
+  using validation retrieval-gain calibration.
+- `augment_scores_with_prediction_delta.py`: appends baseline-vs-retrieval
+  prediction-delta features for retrieval-aware selector learning.
 
 ## Helper Modules
 

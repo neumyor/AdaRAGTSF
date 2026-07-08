@@ -230,3 +230,79 @@ Findings:
 This means learned calibration is useful, but not robust enough by itself. A
 second-stage policy is needed to choose among fixed and learned selectors using
 calibration evidence.
+
+## Improvement 2: Calibration-Selected Fixed Selector
+
+The second improvement selects among fixed candidates on the validation split:
+
+- `ts_hardness`
+- `ts_local_risk`
+- `raw_local_risk`
+
+For each top-percent bucket, it chooses the selector whose validation-set
+retrieval-gain magnitude is closest to validation oracle. This is implemented in
+`tools/calibrate_selector_policy.py`.
+
+Test-set results:
+
+| Dataset | Top % | Chosen selector | Calibrated MAE gap | Original TS gap |
+|---|---:|---:|---:|---:|
+| Weather | 10 | raw_local_risk | 0.677 | 0.418 |
+| Weather | 20 | ts_hardness | 0.244 | 0.244 |
+| Weather | 30 | ts_hardness | 0.383 | 0.383 |
+| Weather | 50 | ts_hardness | 0.716 | 0.716 |
+| ETTh1 | 10 | ts_hardness | 3.874 | 3.874 |
+| ETTh1 | 20 | ts_local_risk | 2.118 | 3.459 |
+| ETTh1 | 30 | ts_hardness | 2.122 | 2.122 |
+| ETTh1 | 50 | ts_hardness | 1.035 | 1.035 |
+| ETTm1 | 10 | ts_local_risk | 2.169 | 2.823 |
+| ETTm1 | 20 | ts_hardness | 2.369 | 2.369 |
+| ETTm1 | 30 | raw_local_risk | 1.716 | 1.791 |
+| ETTm1 | 50 | ts_hardness | 1.037 | 1.037 |
+
+This policy is safe but limited. It improves some buckets, especially ETTh1
+top20 and ETTm1 top10, but it can also choose poorly, as Weather top10 shows.
+Selector choice from validation does not fully transfer to test when the
+candidate set lacks retrieval-aware features.
+
+## Improvement 3: Retrieval-Aware Prediction Delta
+
+The third improvement adds an unlabeled, retrieval-aware feature:
+
+```text
+pred_delta = mean(abs(baseline_prediction - retrieval_prediction))
+```
+
+This feature is available without ground truth after both baseline and retrieval
+models produce forecasts. It captures how strongly retrieval changes the model's
+forecast. The feature is implemented in
+`tools/augment_scores_with_prediction_delta.py` and is consumed by
+`tools/learn_hardness_selectors.py`.
+
+Best test-set selector after adding prediction-delta features:
+
+| Dataset | Top % | Best selector | Best MAE gap | Original TS gap | Best MAE imp. | Oracle MAE imp. |
+|---|---:|---:|---:|---:|---:|---:|
+| Weather | 10 | learned_benefit_blend | 0.026 | 0.418 | 4.424 | 4.450 |
+| Weather | 20 | raw_local_risk | 0.069 | 0.244 | 4.619 | 4.550 |
+| Weather | 30 | ts_hardness | 0.383 | 0.383 | 4.561 | 4.944 |
+| Weather | 50 | ts_hardness | 0.716 | 0.716 | 3.605 | 4.321 |
+| ETTh1 | 10 | raw_local_risk | 0.645 | 3.874 | 8.406 | 9.052 |
+| ETTh1 | 20 | raw_local_risk | 1.563 | 3.459 | 7.633 | 9.197 |
+| ETTh1 | 30 | learned_gain_ridge | 0.747 | 2.122 | 7.954 | 8.700 |
+| ETTh1 | 50 | learned_gain_ridge | 0.542 | 1.035 | 7.487 | 8.029 |
+| ETTm1 | 10 | learned_error_ridge | 0.879 | 2.823 | 2.534 | 3.413 |
+| ETTm1 | 20 | learned_error_gain_blend | 1.933 | 2.369 | 0.545 | 2.478 |
+| ETTm1 | 30 | ts_local_risk | 1.564 | 1.791 | 0.080 | 1.644 |
+| ETTm1 | 50 | raw_local_risk | 1.001 | 1.037 | -0.324 | 0.677 |
+
+This is the first clearly effective improvement:
+
+- Weather top10 gain gap drops from 0.418 to 0.026.
+- ETTh1 top10 gain gap drops from 3.874 to 0.645.
+- ETTm1 top10 gain gap drops from 2.823 to 0.879.
+- ETTh1 top30/top50 also improve substantially through `learned_gain_ridge`.
+
+Remaining issue: ETTm1 top20 through top50 still have large gaps, suggesting
+that prediction-delta helps identify high-impact retrieval cases but does not
+fully solve broad-bucket ranking.

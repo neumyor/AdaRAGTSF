@@ -40,6 +40,8 @@ FEATURE_COLUMNS = [
     "ts_inv_neff",
     "raw_local_risk",
     "raw_novelty",
+    "pred_delta_mae",
+    "pred_delta_mse",
 ]
 
 
@@ -83,6 +85,11 @@ def _features_from_scores(score_payload: np.lib.npyio.NpzFile, rows: np.ndarray)
         "raw_local_risk": score_payload["raw_local_risk"][rows].astype(np.float32),
         "raw_novelty": score_payload["raw_novelty"][rows].astype(np.float32),
     }
+    for optional_name in ("pred_delta_mae", "pred_delta_mse"):
+        if optional_name in score_payload.files:
+            values[optional_name] = score_payload[optional_name][rows].astype(np.float32)
+        else:
+            values[optional_name] = np.zeros(rows.shape[0], dtype=np.float32)
     return np.stack([values[name] for name in FEATURE_COLUMNS], axis=1).astype(np.float32)
 
 
