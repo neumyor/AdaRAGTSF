@@ -21,6 +21,7 @@ from typing import Dict, Iterable, List, Tuple
 
 import numpy as np
 from scipy.stats import spearmanr
+from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.linear_model import LogisticRegression, RidgeCV
 from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.pipeline import make_pipeline
@@ -93,6 +94,34 @@ def _features_from_scores(score_payload: np.lib.npyio.NpzFile, rows: np.ndarray)
     return np.stack([values[name] for name in FEATURE_COLUMNS], axis=1).astype(np.float32)
 
 
+def _augment_design_matrix(x: np.ndarray) -> np.ndarray:
+    """Add simple non-linear interactions for gain/error calibration models."""
+
+    base = np.asarray(x, dtype=np.float32)
+    if base.ndim != 2:
+        raise ValueError("Design matrix must be 2-D.")
+    cols = [base]
+    # Indices follow FEATURE_COLUMNS.
+    ts_hardness = base[:, 0]
+    ts_local_risk = base[:, 1]
+    raw_local_risk = base[:, 4]
+    pred_delta_mae = base[:, 6]
+    pred_delta_mse = base[:, 7]
+    interactions = np.stack(
+        [
+            ts_local_risk * pred_delta_mae,
+            raw_local_risk * pred_delta_mae,
+            ts_hardness * pred_delta_mae,
+            ts_local_risk * pred_delta_mse,
+            pred_delta_mae / np.clip(ts_local_risk, 1.0e-6, None),
+            pred_delta_mae / np.clip(raw_local_risk, 1.0e-6, None),
+        ],
+        axis=1,
+    ).astype(np.float32)
+    cols.append(interactions)
+    return np.concatenate(cols, axis=1)
+
+
 def _aligned_supervision(
     score_file: Path,
     baseline_results: Path,
@@ -134,12 +163,42 @@ def _minmax(x: np.ndarray) -> np.ndarray:
     return ((x - lo) / (hi - lo)).astype(np.float32)
 
 
+def _rank01(x: np.ndarray) -> np.ndarray:
+    values = np.asarray(x, dtype=np.float32).reshape(-1)
+    if values.size <= 1:
+        return np.zeros_like(values, dtype=np.float32)
+    order = np.argsort(values)
+    ranks = np.empty_like(order, dtype=np.float32)
+    ranks[order] = np.arange(values.size, dtype=np.float32)
+    return (ranks / float(values.size - 1)).astype(np.float32)
+
+
 def _fit_models(x_cal: np.ndarray, error_cal: np.ndarray, gain_cal: np.ndarray):
     alphas = np.logspace(-4, 4, 17)
+    x_aug = _augment_design_matrix(x_cal)
     error_model = make_pipeline(StandardScaler(), RidgeCV(alphas=alphas))
     gain_model = make_pipeline(StandardScaler(), RidgeCV(alphas=alphas))
-    error_model.fit(x_cal, error_cal)
-    gain_model.fit(x_cal, gain_cal)
+    error_model.fit(x_aug, error_cal)
+    gain_model.fit(x_aug, gain_cal)
+
+    error_hgb = HistGradientBoostingRegressor(
+        max_iter=40,
+        learning_rate=0.08,
+        max_leaf_nodes=7,
+        l2_regularization=0.05,
+        early_stopping=True,
+        random_state=2026,
+    )
+    gain_hgb = HistGradientBoostingRegressor(
+        max_iter=40,
+        learning_rate=0.08,
+        max_leaf_nodes=7,
+        l2_regularization=0.05,
+        early_stopping=True,
+        random_state=2027,
+    )
+    error_hgb.fit(x_aug, error_cal)
+    gain_hgb.fit(x_aug, gain_cal)
 
     positive = (gain_cal > 0).astype(np.int64)
     if np.unique(positive).shape[0] < 2:
@@ -149,8 +208,41 @@ def _fit_models(x_cal: np.ndarray, error_cal: np.ndarray, gain_cal: np.ndarray):
             StandardScaler(),
             LogisticRegression(max_iter=1000, class_weight="balanced", random_state=2026),
         )
-        positive_model.fit(x_cal, positive)
-    return error_model, gain_model, positive_model
+        positive_model.fit(x_aug, positive)
+
+    top_error = np.zeros_like(positive)
+    k_error = max(1, int(np.ceil(positive.shape[0] * 0.10)))
+    top_error[np.argsort(error_cal)[::-1][:k_error]] = 1
+    if np.unique(top_error).shape[0] < 2:
+        top_error_model = None
+    else:
+        top_error_model = HistGradientBoostingClassifier(
+            max_iter=40,
+            learning_rate=0.08,
+            max_leaf_nodes=7,
+            l2_regularization=0.05,
+            early_stopping=True,
+            random_state=2029,
+        )
+        top_error_model.fit(x_aug, top_error)
+
+    top_gain = np.zeros_like(positive)
+    k_gain = max(1, int(np.ceil(positive.shape[0] * 0.10)))
+    top_gain[np.argsort(gain_cal)[::-1][:k_gain]] = 1
+    if np.unique(top_gain).shape[0] < 2:
+        top_gain_model = None
+    else:
+        top_gain_model = HistGradientBoostingClassifier(
+            max_iter=40,
+            learning_rate=0.08,
+            max_leaf_nodes=7,
+            l2_regularization=0.05,
+            early_stopping=True,
+            random_state=2028,
+        )
+        top_gain_model.fit(x_aug, top_gain)
+
+    return error_model, gain_model, positive_model, error_hgb, gain_hgb, top_gain_model, top_error_model
 
 
 def _safe_spearman(a: np.ndarray, b: np.ndarray) -> float:
@@ -194,18 +286,62 @@ def learn_and_export(
         metric,
     )
 
-    error_model, gain_model, positive_model = _fit_models(x_cal, error_cal, gain_cal)
-    pred_error = error_model.predict(x_test).astype(np.float32)
-    pred_gain = gain_model.predict(x_test).astype(np.float32)
+    (
+        error_model,
+        gain_model,
+        positive_model,
+        error_hgb,
+        gain_hgb,
+        top_gain_model,
+        top_error_model,
+    ) = _fit_models(x_cal, error_cal, gain_cal)
+    x_test_aug = _augment_design_matrix(x_test)
+    pred_error = error_model.predict(x_test_aug).astype(np.float32)
+    pred_gain = gain_model.predict(x_test_aug).astype(np.float32)
     if positive_model is None:
         pred_positive = np.full_like(pred_gain, fill_value=float(np.mean(gain_cal > 0)))
     else:
-        pred_positive = positive_model.predict_proba(x_test)[:, 1].astype(np.float32)
+        pred_positive = positive_model.predict_proba(x_test_aug)[:, 1].astype(np.float32)
+
+    pred_error_hgb = error_hgb.predict(x_test_aug).astype(np.float32)
+    pred_gain_hgb = gain_hgb.predict(x_test_aug).astype(np.float32)
+    if top_gain_model is None:
+        pred_top_gain_hgb = np.full_like(pred_gain, fill_value=0.10)
+    else:
+        pred_top_gain_hgb = top_gain_model.predict_proba(x_test_aug)[:, 1].astype(np.float32)
+    if top_error_model is None:
+        pred_top_error_hgb = np.full_like(pred_gain, fill_value=0.10)
+    else:
+        pred_top_error_hgb = top_error_model.predict_proba(x_test_aug)[:, 1].astype(np.float32)
 
     pred_blend = (_minmax(pred_error) + _minmax(pred_gain)) / 2.0
     pred_benefit_blend = (_minmax(pred_error) + _minmax(pred_gain) + _minmax(pred_positive)) / 3.0
-
+    pred_error_gain_product = _minmax(pred_error) * _minmax(pred_gain)
+    pred_hgb_blend = (_minmax(pred_error_hgb) + _minmax(pred_gain_hgb) + _minmax(pred_top_gain_hgb)) / 3.0
+    pred_hgb_product = _minmax(pred_error_hgb) * _minmax(pred_gain_hgb)
+    pred_oracle_like_blend = (
+        _minmax(pred_top_error_hgb)
+        + _minmax(pred_error_hgb)
+        + _minmax(pred_gain_hgb)
+    ) / 3.0
     payload = {key: test_scores[key][test_rows] for key in test_scores.files if key != "query_indices"}
+    consensus_inputs = [
+        payload["ts_local_risk"],
+        payload["raw_local_risk"],
+        payload.get("pred_delta_mae", np.zeros_like(pred_gain)),
+        pred_error,
+        pred_gain,
+        pred_error_hgb,
+        pred_gain_hgb,
+    ]
+    pred_rank_consensus = np.mean([_rank01(v) for v in consensus_inputs], axis=0).astype(np.float32)
+    final_blend_inputs = [
+        payload["raw_local_risk"],
+        pred_gain,
+        pred_error_gain_product,
+        pred_top_gain_hgb,
+    ]
+    pred_final_blend = np.mean([_rank01(v) for v in final_blend_inputs], axis=0).astype(np.float32)
     payload.update(
         {
             "query_indices": test_idx.astype(np.int64),
@@ -214,6 +350,16 @@ def learn_and_export(
             "learned_gain_positive": pred_positive,
             "learned_error_gain_blend": pred_blend.astype(np.float32),
             "learned_benefit_blend": pred_benefit_blend.astype(np.float32),
+            "learned_error_gain_product": pred_error_gain_product.astype(np.float32),
+            "learned_error_hgb": pred_error_hgb,
+            "learned_gain_hgb": pred_gain_hgb,
+            "learned_top_gain_hgb": pred_top_gain_hgb,
+            "learned_top_error_hgb": pred_top_error_hgb,
+            "learned_hgb_blend": pred_hgb_blend.astype(np.float32),
+            "learned_hgb_product": pred_hgb_product.astype(np.float32),
+            "learned_oracle_like_blend": pred_oracle_like_blend.astype(np.float32),
+            "learned_rank_consensus": pred_rank_consensus,
+            "learned_final_blend": pred_final_blend,
         }
     )
     output_score_file.parent.mkdir(parents=True, exist_ok=True)
@@ -228,6 +374,16 @@ def learn_and_export(
         "learned_gain_positive": pred_positive,
         "learned_error_gain_blend": pred_blend,
         "learned_benefit_blend": pred_benefit_blend,
+        "learned_error_gain_product": pred_error_gain_product,
+        "learned_error_hgb": pred_error_hgb,
+        "learned_gain_hgb": pred_gain_hgb,
+        "learned_top_gain_hgb": pred_top_gain_hgb,
+        "learned_top_error_hgb": pred_top_error_hgb,
+        "learned_hgb_blend": pred_hgb_blend,
+        "learned_hgb_product": pred_hgb_product,
+        "learned_oracle_like_blend": pred_oracle_like_blend,
+        "learned_rank_consensus": pred_rank_consensus,
+        "learned_final_blend": pred_final_blend,
         "oracle_true_error": error_test,
     }
 

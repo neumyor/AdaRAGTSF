@@ -306,3 +306,79 @@ This is the first clearly effective improvement:
 Remaining issue: ETTm1 top20 through top50 still have large gaps, suggesting
 that prediction-delta helps identify high-impact retrieval cases but does not
 fully solve broad-bucket ranking.
+
+## Five-Round Bad-Case Optimization
+
+Bad cases were defined as samples where the current best deployable selector
+disagrees with oracle true-error difficulty in a way that changes retrieval-gain
+magnitude:
+
+- `oracle_not_selector`: oracle top-k samples missed by the selector.
+- `selector_not_oracle`: selector top-k samples not present in oracle top-k.
+
+The dominant bad-case pattern was:
+
+- `oracle_not_selector` samples usually have high baseline error and high
+  positive retrieval gain, but only medium TS structural scores.
+- `selector_not_oracle` samples can have high structural/local-risk scores but
+  moderate baseline error and sometimes negative retrieval gain.
+
+This confirms that pure TS-Hardness is estimating "looks difficult by structure"
+better than "retrieval will improve this sample".
+
+### Iteration Summary
+
+| Iteration | Change | Result |
+|---|---|---|
+| 1 | Add non-linear HGB error/gain/top-gain selectors with interaction features | Strong improvement on ETTh1/ETTm1; HGB training was made lightweight after initial runtime was too high. |
+| 2 | Add top-error HGB classifier and oracle-like blend | Did not reliably improve gain magnitude; being oracle-error-like is not enough. |
+| 3 | Add error-gain product selectors | Improved ETTm1 top10; helped suppress low-gain false positives. |
+| 4 | Add rank-consensus selector | Minor improvement on Weather top50; not enough for broad ETTm1 buckets. |
+| 5 | Add final conservative blend: raw local risk + gain ridge + error-gain product + top-gain HGB | Best ETTm1 top10/top20 result; useful as part of the selector family. |
+
+### Best Selector Found Per Bucket
+
+The table reports the best non-oracle selector found during the five-round
+optimization. Gap is the absolute difference from oracle true-error bucket MAE
+improvement.
+
+| Dataset | Top % | Best selector | Best MAE imp. | Oracle MAE imp. | Gap |
+|---|---:|---:|---:|---:|---:|
+| Weather | 10 | learned_benefit_blend | 4.424 | 4.450 | 0.026 |
+| Weather | 20 | raw_local_risk | 4.619 | 4.550 | 0.069 |
+| Weather | 30 | ts_hardness | 4.561 | 4.944 | 0.383 |
+| Weather | 50 | learned_rank_consensus | 3.634 | 4.321 | 0.686 |
+| ETTh1 | 10 | raw_local_risk | 8.406 | 9.052 | 0.645 |
+| ETTh1 | 20 | learned_top_gain_hgb | 7.896 | 9.197 | 1.301 |
+| ETTh1 | 30 | learned_top_gain_hgb | 8.006 | 8.700 | 0.694 |
+| ETTh1 | 50 | learned_final_blend | 7.752 | 8.029 | 0.278 |
+| ETTm1 | 10 | learned_final_blend | 3.597 | 3.413 | 0.185 |
+| ETTm1 | 20 | learned_final_blend | 1.587 | 2.478 | 0.890 |
+| ETTm1 | 30 | learned_gain_ridge | 0.800 | 1.644 | 0.844 |
+| ETTm1 | 50 | learned_gain_ridge | -0.035 | 0.677 | 0.712 |
+
+### Final Recommendation
+
+The most effective solution is not a single fixed TS-Hardness formula. The best
+current solution is a retrieval-aware selector family:
+
+1. Build structural hardness features and local historical risk.
+2. Add retrieval-aware prediction delta features.
+3. Learn error/gain selectors on a calibration split.
+4. Use bucket-specific calibrated selector choice among:
+   - `raw_local_risk`
+   - `ts_hardness`
+   - `learned_benefit_blend`
+   - `learned_top_gain_hgb`
+   - `learned_gain_ridge`
+   - `learned_final_blend`
+
+Among the new methods, `learned_final_blend` is the best single conservative
+addition for difficult ETTm1 cases, while `learned_top_gain_hgb` is strongest on
+ETTh1 medium/wide hard buckets. Weather remains mostly solved by the earlier
+prediction-delta benefit blend and raw/TS local risk.
+
+The next unsolved issue is selector transfer: choosing the right selector from
+validation does not always transfer perfectly to test. A robust next step is
+cross-validated selector selection or multiple calibration windows instead of a
+single validation split.

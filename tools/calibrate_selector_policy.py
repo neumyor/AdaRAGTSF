@@ -40,6 +40,13 @@ def parse_args() -> argparse.Namespace:
             "learned_gain_positive",
             "learned_error_gain_blend",
             "learned_benefit_blend",
+            "pred_delta_mae",
+            "learned_error_hgb",
+            "learned_gain_hgb",
+            "learned_top_gain_hgb",
+            "learned_top_error_hgb",
+            "learned_hgb_blend",
+            "learned_oracle_like_blend",
         ],
     )
     ap.add_argument("--output-score-file", required=True, type=Path)
