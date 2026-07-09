@@ -382,3 +382,122 @@ The next unsolved issue is selector transfer: choosing the right selector from
 validation does not always transfer perfectly to test. A robust next step is
 cross-validated selector selection or multiple calibration windows instead of a
 single validation split.
+
+## Auxiliary Feature Validation
+
+This section validates whether additional label-free information can reduce the
+gap between deployable hard buckets and oracle true-error hard buckets for the
+retrieval-gain question.
+
+New tool outputs:
+
+- `tools/augment_scores_with_auxiliary_features.py`
+- `tools/evaluate_auxiliary_feature_ablation.py`
+- `outputs/reports/ts_hardness_{dataset}_tsmixer_96_24_{val_}aux.npz`
+- `outputs/reports/auxiliary_feature_ablation_{weather,etth1,ettm1}.json`
+- `outputs/reports/full_aux_selected_summary.json`
+
+### Auxiliary Information Tested
+
+Each group is tested as an increment over the current useful feature
+`prediction_delta`, because earlier validation showed that retrieval-aware
+prediction movement is the strongest label-free signal.
+
+| Group | Features | Deployable before labels? | Notes |
+|---|---|---:|---|
+| `timestamp` | cyclic input-end, prediction-start, and horizon hour/day/month phase | yes | Uses the CSV `date` column and split-local sample index mapping. |
+| `position` | normalized split position, horizon crosses day/week/month, hour-to-day-end | yes | Captures test-time drift and boundary effects. |
+| `regime` | input level, variance, slope, diff volatility, half-window and recent-window shifts | yes | Captures local non-stationarity. |
+| `channel` | channel dispersion and channel-wise prediction-delta max/std | yes | Captures multivariate concentration of retrieval changes. |
+| `neighbor` | query-vs-retrieved-history distance/correlation and retrieved-future vs retrieval-pred distance | partly | Current runs saved test neighbors only, so this is diagnostic unless val neighbors are also captured. |
+
+Important limitation: the current retrieval experiment saved `test_neighbor_*`
+but not `val_neighbor_*`. Therefore, neighbor features are meaningful as
+test-only diagnostics, but they cannot yet be fairly trained on the validation
+split without rerunning retrieval evaluation with validation-neighbor capture.
+
+### Fast Ablation Results
+
+The table reports best non-oracle selector gap to oracle MAE improvement. Lower
+is better. Positive improvement means the auxiliary group reduces the gap versus
+the current `prediction_delta` baseline.
+
+| Dataset | Group | Top10 gap | Top20 gap | Top30 gap | Top50 gap | Main read |
+|---|---|---:|---:|---:|---:|---|
+| Weather | `pred_delta` baseline | 0.219 | 0.069 | 0.383 | 0.716 | Current fast baseline. |
+| Weather | `+timestamp` | 0.063 | 0.034 | 0.036 | 0.290 | Strongly useful, especially top30/top50. |
+| Weather | `+position` | 0.125 | 0.038 | 0.236 | 0.068 | Very useful for broad bucket. |
+| Weather | `+regime` | 0.000 | 0.069 | 0.383 | 0.073 | Very useful for top10/top50. |
+| Weather | `+channel` | 0.274 | 0.069 | 0.383 | 0.716 | Not useful as a learned increment. |
+| ETTh1 | `pred_delta` baseline | 0.645 | 1.563 | 0.933 | 0.333 | Current fast baseline. |
+| ETTh1 | `+timestamp` | 0.645 | 1.073 | 0.371 | 0.337 | Useful for top20/top30. |
+| ETTh1 | `+position` | 0.645 | 0.960 | 0.388 | 0.341 | Useful for top20/top30. |
+| ETTh1 | `time_all` | 0.645 | 1.161 | 0.461 | 0.266 | Best for top50 among time features. |
+| ETTh1 | `+regime` | 0.645 | 1.563 | 1.019 | 0.210 | Only helps top50. |
+| ETTh1 | `+channel` | 0.645 | 1.543 | 0.939 | 0.388 | Mostly neutral or worse. |
+| ETTm1 | `pred_delta` baseline | 0.258 | 0.670 | 0.844 | 0.712 | Current fast baseline. |
+| ETTm1 | `+timestamp` | 0.360 | 1.343 | 1.407 | 1.001 | Harmful. |
+| ETTm1 | `+position` | 0.918 | 1.955 | 1.564 | 1.001 | Harmful. |
+| ETTm1 | `+regime` | 2.087 | 0.889 | 0.726 | 0.661 | Helps top30/top50 slightly but hurts top10. |
+| ETTm1 | `+channel` | 2.169 | 1.955 | 1.564 | 1.001 | Harmful. |
+
+### Full Selector Recheck on Promising Groups
+
+Promising groups from the fast ablation were rerun through the full selector
+family in `tools/learn_hardness_selectors.py`, including HGB selectors.
+
+| Dataset | Group | Top10 best gap | Top20 best gap | Top30 best gap | Top50 best gap | Best selectors observed |
+|---|---|---:|---:|---:|---:|---|
+| Weather | `+timestamp` | 0.063 | 0.032 | 0.036 | 0.290 | `learned_gain_positive`, `learned_rank_consensus` |
+| Weather | `+position` | 0.125 | 0.038 | 0.185 | 0.005 | `learned_error_gain_product`, `learned_hgb_product` |
+| Weather | `+regime` | 0.000 | 0.069 | 0.383 | 0.073 | `learned_benefit_blend`, `learned_gain_positive` |
+| Weather | `deployable_all` | 0.274 | 0.069 | 0.383 | 0.080 | Mixed; combining all deployable features overfits. |
+| ETTh1 | `+timestamp` | 0.645 | 0.914 | 0.371 | 0.353 | `raw_local_risk`, `learned_error_ridge`, `learned_rank_consensus` |
+| ETTh1 | `+position` | 0.645 | 0.943 | 0.388 | 0.285 | `raw_local_risk`, `learned_gain_ridge`, `learned_final_blend` |
+| ETTh1 | `time_all` | 0.645 | 0.833 | 0.461 | 0.266 | `learned_top_gain_hgb`, `learned_gain_ridge` |
+| ETTm1 | `+regime` | 1.528 | 0.889 | 0.726 | 0.535 | Helps wider buckets but is unsafe for top10. |
+
+Full recheck confirms the fast ablation pattern:
+
+- Weather benefits from timestamp, position, and regime features, but not from
+  naively combining every feature.
+- ETTh1 benefits most from time/position features on medium buckets; top10
+  remains best served by `raw_local_risk`.
+- ETTm1 is fragile: extra time/channel features make selector transfer worse,
+  and regime should only be considered for broad buckets.
+
+### Feature Diagnostics
+
+Top diagnostic correlations on test:
+
+| Dataset | Strong diagnostic signals | Interpretation |
+|---|---|---|
+| Weather | `regime_slope_abs_mean` has Spearman 0.510 with error and 0.317 with gain; month phase has about -0.314 with gain | Weather hard/gain cases are tied to local dynamics and seasonal phase. |
+| Weather | `neighbor_fut_mae_to_retrieval_pred` has Spearman 0.530 with error | Retrieved future disagreement is a strong diagnostic, but val neighbors are missing. |
+| ETTh1 | `pred_delta_mse` has Spearman 0.431 with error and 0.214 with gain; `regime_std_mean` has 0.385 with error and 0.229 with gain | Retrieval movement and local volatility explain ETTh1 difficulty. |
+| ETTh1 | timestamp/position correlations are modest, but they improve medium bucket selection | Time information is not strong alone but helps calibration boundaries. |
+| ETTm1 | `pred_delta_mse` has 0.362 with error but near-zero gain correlation; timestamp hour phase correlates with error, not gain | Extra features predict error more than retrieval benefit, so they can hurt retrieval-gain selection. |
+| ETTm1 | `neighbor_fut_mae_to_retrieval_pred` has 0.467 with error but only 0.052 with gain | Neighbor diagnostics explain hard forecasting cases, not necessarily positive retrieval benefit. |
+
+### Conclusion
+
+The useful auxiliary information is dataset- and bucket-dependent.
+
+Recommended policy update:
+
+1. Keep `prediction_delta` as the default retrieval-aware signal.
+2. Add `timestamp` and `position` as candidate feature groups for Weather and
+   ETTh1 medium/broad buckets.
+3. Add `regime` as a candidate for Weather top10/top50 and ETTm1 broad buckets,
+   but do not use it by default for ETTm1 top10.
+4. Do not add `channel` as a default feature group yet; it is mostly neutral or
+   harmful in this validation.
+5. Rerun retrieval evaluation with validation-neighbor capture before using
+   `neighbor` features in learned selectors. The test-only diagnostics are
+   strong for forecasting error, but not yet validated for deployable
+   retrieval-gain selection.
+
+The next implementation step should be a feature-group-aware selector policy:
+instead of one universal selector, calibrate among `pred_delta`, `+timestamp`,
+`+position`, `+regime`, and selected combinations per dataset/bucket using
+multiple calibration windows.

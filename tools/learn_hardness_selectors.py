@@ -34,16 +34,68 @@ if str(PROJECT_ROOT) not in sys.path:
 from tools.error_metrics_utils import compute_sample_errors
 
 
-FEATURE_COLUMNS = [
+BASE_FEATURE_COLUMNS = [
     "ts_hardness",
     "ts_local_risk",
     "ts_novelty",
     "ts_inv_neff",
     "raw_local_risk",
     "raw_novelty",
+]
+
+PREDICTION_DELTA_FEATURE_COLUMNS = [
     "pred_delta_mae",
     "pred_delta_mse",
 ]
+
+OPTIONAL_FEATURE_GROUPS = {
+    "prediction_delta": PREDICTION_DELTA_FEATURE_COLUMNS,
+    "timestamp": [
+        "time_input_end_hour_sin",
+        "time_input_end_hour_cos",
+        "time_input_end_dow_sin",
+        "time_input_end_dow_cos",
+        "time_input_end_month_sin",
+        "time_input_end_month_cos",
+        "time_pred_start_hour_sin",
+        "time_pred_start_hour_cos",
+        "time_pred_start_dow_sin",
+        "time_pred_start_dow_cos",
+        "time_pred_horizon_hour_sin_mean",
+        "time_pred_horizon_hour_cos_mean",
+        "time_pred_horizon_dow_sin_mean",
+        "time_pred_horizon_dow_cos_mean",
+    ],
+    "position": [
+        "pos_split_frac",
+        "pos_pred_cross_day",
+        "pos_pred_cross_week",
+        "pos_pred_cross_month",
+        "pos_input_end_hour_to_day_end",
+    ],
+    "regime": [
+        "regime_abs_level_mean",
+        "regime_std_mean",
+        "regime_slope_abs_mean",
+        "regime_diff_std_mean",
+        "regime_half_shift_abs_mean",
+        "regime_recent_shift_abs_mean",
+    ],
+    "channel": [
+        "channel_input_std_std",
+        "channel_input_slope_abs_max",
+        "channel_pred_delta_mae_max",
+        "channel_pred_delta_mae_std",
+        "channel_pred_delta_mse_max",
+        "channel_pred_delta_mse_std",
+    ],
+    "neighbor": [
+        "neighbor_hist_mae",
+        "neighbor_hist_mse",
+        "neighbor_hist_corr",
+        "neighbor_fut_mae_to_retrieval_pred",
+    ],
+}
 
 
 def parse_args() -> argparse.Namespace:
@@ -56,6 +108,13 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--calibration-split", default="val")
     ap.add_argument("--test-split", default="test")
     ap.add_argument("--metric", default="mae", choices=["mae", "mse", "rmse"])
+    ap.add_argument(
+        "--feature-groups",
+        nargs="+",
+        default=["prediction_delta"],
+        choices=sorted(OPTIONAL_FEATURE_GROUPS),
+        help="Optional feature groups to add on top of the base TS-Hardness features.",
+    )
     ap.add_argument("--output-score-file", required=True, type=Path)
     ap.add_argument("--output-report", required=True, type=Path)
     return ap.parse_args()
@@ -76,7 +135,21 @@ def _index_map(indices: np.ndarray) -> Dict[int, int]:
     return {int(v): i for i, v in enumerate(indices.tolist())}
 
 
-def _features_from_scores(score_payload: np.lib.npyio.NpzFile, rows: np.ndarray) -> np.ndarray:
+def _feature_columns(feature_groups: Iterable[str]) -> List[str]:
+    columns = list(BASE_FEATURE_COLUMNS)
+    columns.extend(PREDICTION_DELTA_FEATURE_COLUMNS)
+    for group in feature_groups:
+        if group == "prediction_delta":
+            continue
+        columns.extend(OPTIONAL_FEATURE_GROUPS[group])
+    return columns
+
+
+def _features_from_scores(
+    score_payload: np.lib.npyio.NpzFile,
+    rows: np.ndarray,
+    feature_columns: List[str],
+) -> np.ndarray:
     neff = score_payload["ts_n_eff"][rows].astype(np.float32)
     values = {
         "ts_hardness": score_payload["ts_hardness"][rows].astype(np.float32),
@@ -86,12 +159,14 @@ def _features_from_scores(score_payload: np.lib.npyio.NpzFile, rows: np.ndarray)
         "raw_local_risk": score_payload["raw_local_risk"][rows].astype(np.float32),
         "raw_novelty": score_payload["raw_novelty"][rows].astype(np.float32),
     }
-    for optional_name in ("pred_delta_mae", "pred_delta_mse"):
+    for optional_name in feature_columns:
+        if optional_name in values:
+            continue
         if optional_name in score_payload.files:
             values[optional_name] = score_payload[optional_name][rows].astype(np.float32)
         else:
             values[optional_name] = np.zeros(rows.shape[0], dtype=np.float32)
-    return np.stack([values[name] for name in FEATURE_COLUMNS], axis=1).astype(np.float32)
+    return np.stack([values[name] for name in feature_columns], axis=1).astype(np.float32)
 
 
 def _augment_design_matrix(x: np.ndarray) -> np.ndarray:
@@ -128,6 +203,7 @@ def _aligned_supervision(
     retrieval_results: Path,
     split: str,
     metric: str,
+    feature_columns: List[str],
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.lib.npyio.NpzFile, np.ndarray]:
     scores = np.load(score_file, allow_pickle=False)
     score_idx = scores["query_indices"].astype(np.int64)
@@ -145,7 +221,7 @@ def _aligned_supervision(
     b_rows = np.asarray([bmap[i] for i in common], dtype=np.int64)
     r_rows = np.asarray([rmap[i] for i in common], dtype=np.int64)
 
-    x = _features_from_scores(scores, s_rows)
+    x = _features_from_scores(scores, s_rows, feature_columns)
     baseline_error = compute_sample_errors(b_pred[b_rows], b_true[b_rows], metric=metric).astype(np.float32)
     retrieval_error = compute_sample_errors(r_pred[r_rows], r_true[r_rows], metric=metric).astype(np.float32)
     gain = (baseline_error - retrieval_error).astype(np.float32)
@@ -270,13 +346,17 @@ def learn_and_export(
     test_split: str,
     metric: str,
     output_score_file: Path,
+    feature_groups: Iterable[str] = ("prediction_delta",),
 ) -> Dict:
+    selected_feature_groups = list(feature_groups)
+    feature_columns = _feature_columns(selected_feature_groups)
     cal_idx, x_cal, error_cal, gain_cal, _, _ = _aligned_supervision(
         calibration_score_file,
         baseline_results,
         retrieval_results,
         calibration_split,
         metric,
+        feature_columns,
     )
     test_idx, x_test, error_test, gain_test, test_scores, test_rows = _aligned_supervision(
         test_score_file,
@@ -284,6 +364,7 @@ def learn_and_export(
         retrieval_results,
         test_split,
         metric,
+        feature_columns,
     )
 
     (
@@ -407,7 +488,8 @@ def learn_and_export(
             "positive_gain_rate": float(np.mean(gain_test > 0)),
         },
         "selector_quality": {},
-        "feature_columns": FEATURE_COLUMNS,
+        "feature_groups": selected_feature_groups,
+        "feature_columns": feature_columns,
     }
     for name, values in selectors.items():
         metrics = {
@@ -439,6 +521,7 @@ def main() -> None:
         test_split=args.test_split,
         metric=args.metric,
         output_score_file=args.output_score_file.expanduser().resolve(),
+        feature_groups=args.feature_groups,
     )
     args.output_report.parent.mkdir(parents=True, exist_ok=True)
     args.output_report.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
