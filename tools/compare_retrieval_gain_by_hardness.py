@@ -85,6 +85,9 @@ def _aligned_arrays(
         "retrieval_mse": r_err_mse.astype(np.float32),
         "oracle_true_error": selector_true_error.astype(np.float32),
     }
+    oracle_gain = (b_err_mae - r_err_mae).astype(np.float32)
+    out["oracle_gain"] = oracle_gain
+    out["oracle_error_gain"] = (b_err_mae * np.maximum(oracle_gain, 0.0)).astype(np.float32)
     for key in scores.files:
         if key == "query_indices":
             continue

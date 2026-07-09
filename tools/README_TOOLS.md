@@ -27,6 +27,9 @@ they can be summarized later.
   selectors and exports learned test-set hardness scores.
 - `calibrate_selector_policy.py`: chooses a selector per top-percent bucket
   using validation retrieval-gain calibration.
+- `calibrate_feature_group_policy.py`: chooses the feature-group variant and
+  selector from a chronological validation train/select split, then evaluates
+  test once for true-error, gain, and error-gain oracle targets.
 - `augment_scores_with_prediction_delta.py`: appends baseline-vs-retrieval
   prediction-delta features for retrieval-aware selector learning.
 - `augment_scores_with_auxiliary_features.py`: appends timestamp, prediction

@@ -40,13 +40,17 @@ def test_compare_retrieval_gain_by_hardness_reports_bucket_gains(tmp_path: Path)
         split="test",
         metric="mae",
         percents=[50],
-        selectors=["ts_hardness", "oracle_true_error"],
+        selectors=["ts_hardness", "oracle_true_error", "oracle_gain", "oracle_error_gain"],
     )
 
     assert result["overall"]["mae_improvement_pct"] == 30.0
     ts_top50 = result["selectors"]["ts_hardness"][0]
     oracle_top50 = result["selectors"]["oracle_true_error"][0]
+    gain_top50 = result["selectors"]["oracle_gain"][0]
+    error_gain_top50 = result["selectors"]["oracle_error_gain"][0]
     assert ts_top50["num_samples"] == 2
     assert ts_top50["mae_improvement_pct"] > result["overall"]["mae_improvement_pct"]
     assert ts_top50["oracle_recall_at_same_k"] == 1.0
     assert oracle_top50["oracle_jaccard"] == 1.0
+    assert gain_top50["mae_improvement_pct"] > 0.0
+    assert error_gain_top50["mae_improvement_pct"] > 0.0
