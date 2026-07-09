@@ -38,6 +38,14 @@ data:
       - input_diff_std_mean
       - input_half_shift_abs_mean
       - input_recent_shift_abs_mean
+    retrieval_benefit:
+      - train_neighbor_history_distance
+      - train_neighbor_future_consensus
+      - neighbor_future_to_baseline_prediction_distance
+      - neighbor_future_to_retrieval_prediction_distance
+      - retrieval_delta_to_neighbor_future_alignment
+      - retrieval_delta_smoothness
+      - retrieval_delta_trend_alignment
 
 selector_family:
   calibration_targets:
@@ -77,5 +85,7 @@ ablation_variants:
   - plus_timestamp
   - plus_position
   - plus_regime
-  - final_no_regime
-  - final_full
+    - final_no_regime
+    - final_full
+    - benefit_neighbors
+    - benefit_full

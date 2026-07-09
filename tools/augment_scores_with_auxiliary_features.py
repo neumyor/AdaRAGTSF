@@ -27,6 +27,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--target", default="OT")
     ap.add_argument("--baseline-results", type=Path)
     ap.add_argument("--retrieval-results", type=Path)
+    ap.add_argument("--benefit-neighbor-topk", type=int, default=8)
+    ap.add_argument("--benefit-neighbor-ref-limit", type=int, default=5000)
+    ap.add_argument("--benefit-neighbor-points", type=int, default=24)
     ap.add_argument("--output", required=True, type=Path)
     return ap.parse_args()
 
@@ -114,6 +117,13 @@ def _timestamp_features(dates: pd.Series, raw_rows: np.ndarray, seq_len: int, pr
 
 def _window_stack(data: np.ndarray, raw_rows: np.ndarray, seq_len: int) -> np.ndarray:
     return np.stack([data[int(i) : int(i) + seq_len] for i in raw_rows.tolist()], axis=0).astype(np.float32)
+
+
+def _future_stack(data: np.ndarray, raw_rows: np.ndarray, seq_len: int, pred_len: int) -> np.ndarray:
+    return np.stack(
+        [data[int(i) + seq_len : int(i) + seq_len + pred_len] for i in raw_rows.tolist()],
+        axis=0,
+    ).astype(np.float32)
 
 
 def _regime_features(data: np.ndarray, raw_rows: np.ndarray, seq_len: int) -> Dict[str, np.ndarray]:
@@ -214,6 +224,144 @@ def _neighbor_features(
     }
 
 
+def _take_even_steps(x: np.ndarray, n_points: int) -> np.ndarray:
+    if n_points <= 0 or x.shape[1] <= n_points:
+        return x
+    idx = np.linspace(0, x.shape[1] - 1, num=n_points).round().astype(np.int64)
+    return x[:, idx, :]
+
+
+def _zscore_windows(x: np.ndarray, eps: float = 1.0e-6) -> np.ndarray:
+    mu = x.mean(axis=1, keepdims=True)
+    sd = x.std(axis=1, keepdims=True)
+    return (x - mu) / np.clip(sd, eps, None)
+
+
+def _topk_distances(query_feat: np.ndarray, ref_feat: np.ndarray, topk: int, chunk: int = 256):
+    k = min(max(1, int(topk)), ref_feat.shape[0])
+    all_idx = []
+    all_dist = []
+    ref_norm = np.sum(ref_feat * ref_feat, axis=1, keepdims=True).T
+    for start in range(0, query_feat.shape[0], chunk):
+        end = min(query_feat.shape[0], start + chunk)
+        q = query_feat[start:end]
+        q_norm = np.sum(q * q, axis=1, keepdims=True)
+        d2 = np.maximum(q_norm + ref_norm - 2.0 * (q @ ref_feat.T), 0.0)
+        idx = np.argpartition(d2, kth=k - 1, axis=1)[:, :k]
+        dist = np.take_along_axis(np.sqrt(d2, dtype=np.float32), idx, axis=1)
+        order = np.argsort(dist, axis=1)
+        all_idx.append(np.take_along_axis(idx, order, axis=1))
+        all_dist.append(np.take_along_axis(dist, order, axis=1))
+    return np.concatenate(all_idx, axis=0).astype(np.int64), np.concatenate(all_dist, axis=0).astype(np.float32)
+
+
+def _load_aligned_predictions(
+    baseline_results: Path | None,
+    retrieval_results: Path | None,
+    split: str,
+    query_indices: np.ndarray,
+) -> Tuple[np.ndarray | None, np.ndarray | None]:
+    if baseline_results is None or retrieval_results is None:
+        return None, None
+    b_pred_path = baseline_results / f"{split}_pred.npy"
+    r_pred_path = retrieval_results / f"{split}_pred.npy"
+    b_idx_path = baseline_results / f"{split}_indices.npy"
+    r_idx_path = retrieval_results / f"{split}_indices.npy"
+    if not b_pred_path.exists() or not r_pred_path.exists() or not b_idx_path.exists() or not r_idx_path.exists():
+        return None, None
+    b_pred = np.load(b_pred_path, allow_pickle=False).astype(np.float32)
+    r_pred = np.load(r_pred_path, allow_pickle=False).astype(np.float32)
+    b_idx = np.load(b_idx_path, allow_pickle=False).astype(np.int64)
+    r_idx = np.load(r_idx_path, allow_pickle=False).astype(np.int64)
+    bmap = {int(v): i for i, v in enumerate(b_idx.tolist())}
+    rmap = {int(v): i for i, v in enumerate(r_idx.tolist())}
+    b_rows = np.asarray([bmap[int(i)] for i in query_indices.tolist()], dtype=np.int64)
+    r_rows = np.asarray([rmap[int(i)] for i in query_indices.tolist()], dtype=np.int64)
+    return b_pred[b_rows], r_pred[r_rows]
+
+
+def _cosine_rows(a: np.ndarray, b: np.ndarray, eps: float = 1.0e-8) -> np.ndarray:
+    af = a.reshape(a.shape[0], -1)
+    bf = b.reshape(b.shape[0], -1)
+    denom = np.linalg.norm(af, axis=1) * np.linalg.norm(bf, axis=1)
+    return (np.sum(af * bf, axis=1) / np.clip(denom, eps, None)).astype(np.float32)
+
+
+def _benefit_neighbor_features(
+    data: np.ndarray,
+    raw_rows: np.ndarray,
+    query_indices: np.ndarray,
+    dataset_kind: str,
+    seq_len: int,
+    pred_len: int,
+    baseline_results: Path | None,
+    retrieval_results: Path | None,
+    split: str,
+    topk: int,
+    ref_limit: int,
+    feature_points: int,
+) -> Dict[str, np.ndarray]:
+    train_border1, train_border2 = _split_borders(dataset_kind, data.shape[0], seq_len, "train")
+    n_train_windows = max(0, train_border2 - train_border1 - seq_len - pred_len + 1)
+    if n_train_windows <= 0:
+        raise ValueError("Training split is too short to build retrieval-benefit neighbor features.")
+    train_rows = train_border1 + np.arange(n_train_windows, dtype=np.int64)
+    if ref_limit is not None and ref_limit > 0 and train_rows.shape[0] > ref_limit:
+        pos = np.linspace(0, train_rows.shape[0] - 1, num=int(ref_limit)).round().astype(np.int64)
+        train_rows = train_rows[pos]
+
+    query_hist = _window_stack(data, raw_rows, seq_len)
+    ref_hist = _window_stack(data, train_rows, seq_len)
+    ref_fut = _future_stack(data, train_rows, seq_len, pred_len)
+    query_feat = _zscore_windows(_take_even_steps(query_hist, feature_points)).reshape(query_hist.shape[0], -1)
+    ref_feat = _zscore_windows(_take_even_steps(ref_hist, feature_points)).reshape(ref_hist.shape[0], -1)
+    nn_idx, nn_dist = _topk_distances(query_feat.astype(np.float32), ref_feat.astype(np.float32), topk=topk)
+    nn_fut = ref_fut[nn_idx]
+    fut_mean = nn_fut.mean(axis=1)
+    fut_std = nn_fut.std(axis=1)
+    fut_range = nn_fut.max(axis=1) - nn_fut.min(axis=1)
+
+    baseline_pred, retrieval_pred = _load_aligned_predictions(baseline_results, retrieval_results, split, query_indices)
+    if baseline_pred is None or retrieval_pred is None:
+        zeros = np.zeros(raw_rows.shape[0], dtype=np.float32)
+        return {
+            "rb_neighbor_hist_mae_min": nn_dist[:, 0].astype(np.float32),
+            "rb_neighbor_hist_mae_mean": nn_dist.mean(axis=1).astype(np.float32),
+            "rb_neighbor_hist_mae_std": nn_dist.std(axis=1).astype(np.float32),
+            "rb_neighbor_fut_std_mean": fut_std.mean(axis=(1, 2)).astype(np.float32),
+            "rb_neighbor_fut_range_mean": fut_range.mean(axis=(1, 2)).astype(np.float32),
+            "rb_neighbor_future_to_base_mae": zeros,
+            "rb_neighbor_future_to_retrieval_mae": zeros,
+            "rb_delta_to_neighbor_alignment": zeros,
+            "rb_delta_neighbor_gap_mae": zeros,
+            "rb_delta_highfreq_ratio": zeros,
+            "rb_delta_trend_alignment": zeros,
+        }
+
+    delta = retrieval_pred - baseline_pred
+    neighbor_direction = fut_mean - baseline_pred
+    delta_diff = np.diff(delta, axis=1)
+    highfreq = np.mean(np.abs(delta_diff), axis=(1, 2))
+    magnitude = np.mean(np.abs(delta), axis=(1, 2))
+    delta_trend = delta[:, -1, :] - delta[:, 0, :]
+    neighbor_trend = neighbor_direction[:, -1, :] - neighbor_direction[:, 0, :]
+    trend_denom = np.linalg.norm(delta_trend, axis=1) * np.linalg.norm(neighbor_trend, axis=1)
+    trend_align = np.sum(delta_trend * neighbor_trend, axis=1) / np.clip(trend_denom, 1.0e-8, None)
+    return {
+        "rb_neighbor_hist_mae_min": nn_dist[:, 0].astype(np.float32),
+        "rb_neighbor_hist_mae_mean": nn_dist.mean(axis=1).astype(np.float32),
+        "rb_neighbor_hist_mae_std": nn_dist.std(axis=1).astype(np.float32),
+        "rb_neighbor_fut_std_mean": fut_std.mean(axis=(1, 2)).astype(np.float32),
+        "rb_neighbor_fut_range_mean": fut_range.mean(axis=(1, 2)).astype(np.float32),
+        "rb_neighbor_future_to_base_mae": np.mean(np.abs(fut_mean - baseline_pred), axis=(1, 2)).astype(np.float32),
+        "rb_neighbor_future_to_retrieval_mae": np.mean(np.abs(fut_mean - retrieval_pred), axis=(1, 2)).astype(np.float32),
+        "rb_delta_to_neighbor_alignment": _cosine_rows(delta, neighbor_direction),
+        "rb_delta_neighbor_gap_mae": np.mean(np.abs(delta - neighbor_direction), axis=(1, 2)).astype(np.float32),
+        "rb_delta_highfreq_ratio": (highfreq / np.clip(magnitude, 1.0e-8, None)).astype(np.float32),
+        "rb_delta_trend_alignment": trend_align.astype(np.float32),
+    }
+
+
 def augment(args: argparse.Namespace) -> Dict[str, float]:
     payload = np.load(args.score_file, allow_pickle=False)
     query_indices = payload["query_indices"].astype(np.int64)
@@ -231,6 +379,22 @@ def augment(args: argparse.Namespace) -> Dict[str, float]:
     features.update(_regime_features(data, raw_rows, args.seq_len))
     features.update(_load_prediction_delta_channels(args.baseline_results, args.retrieval_results, args.split, query_indices))
     features.update(_neighbor_features(data, raw_rows, query_indices, args.retrieval_results, args.split, args.seq_len))
+    features.update(
+        _benefit_neighbor_features(
+            data=data,
+            raw_rows=raw_rows,
+            query_indices=query_indices,
+            dataset_kind=args.dataset_kind,
+            seq_len=args.seq_len,
+            pred_len=args.pred_len,
+            baseline_results=args.baseline_results,
+            retrieval_results=args.retrieval_results,
+            split=args.split,
+            topk=getattr(args, "benefit_neighbor_topk", 8),
+            ref_limit=getattr(args, "benefit_neighbor_ref_limit", 5000),
+            feature_points=getattr(args, "benefit_neighbor_points", 24),
+        )
+    )
     for key, value in features.items():
         out_payload[key] = np.nan_to_num(value.astype(np.float32), copy=False)
 

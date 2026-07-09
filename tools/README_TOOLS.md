@@ -34,7 +34,9 @@ they can be summarized later.
   prediction-delta features for retrieval-aware selector learning.
 - `augment_scores_with_auxiliary_features.py`: appends timestamp, prediction
   window-position, local-regime, channel, and retrieval-neighbor diagnostic
-  features to TS-Hardness score files.
+  features to TS-Hardness score files. It also appends `rb_*`
+  retrieval-benefit features based on approximate training-neighbor quality and
+  retrieval prediction-delta direction.
 - `evaluate_auxiliary_feature_ablation.py`: runs fast final/exploratory
   feature-group ablations for retrieval-beneficial hard-bucket selection.
 

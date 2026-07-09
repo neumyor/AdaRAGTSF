@@ -34,6 +34,8 @@ FINAL_ABLATIONS = {
     "plus_regime": ["prediction_delta", "regime"],
     "final_no_regime": ["prediction_delta", "timestamp", "position"],
     "final_full": ["prediction_delta", "timestamp", "position", "regime"],
+    "benefit_neighbors": ["prediction_delta", "retrieval_benefit"],
+    "benefit_full": ["prediction_delta", "timestamp", "position", "regime", "retrieval_benefit"],
 }
 
 

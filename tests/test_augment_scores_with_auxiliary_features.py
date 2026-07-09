@@ -69,9 +69,10 @@ def test_augment_scores_with_auxiliary_features_adds_expected_keys(tmp_path: Pat
     )
 
     payload = np.load(out, allow_pickle=False)
-    assert summary["num_features_added"] == 37.0
+    assert summary["num_features_added"] == 48.0
     assert "time_pred_start_hour_sin" in payload.files
     assert "regime_recent_shift_abs_mean" in payload.files
     assert "channel_pred_delta_mae_max" in payload.files
     assert "neighbor_hist_mae" in payload.files
+    assert "rb_delta_to_neighbor_alignment" in payload.files
     assert payload["time_pred_start_hour_sin"].shape == (3,)

@@ -95,6 +95,19 @@ OPTIONAL_FEATURE_GROUPS = {
         "neighbor_hist_corr",
         "neighbor_fut_mae_to_retrieval_pred",
     ],
+    "retrieval_benefit": [
+        "rb_neighbor_hist_mae_min",
+        "rb_neighbor_hist_mae_mean",
+        "rb_neighbor_hist_mae_std",
+        "rb_neighbor_fut_std_mean",
+        "rb_neighbor_fut_range_mean",
+        "rb_neighbor_future_to_base_mae",
+        "rb_neighbor_future_to_retrieval_mae",
+        "rb_delta_to_neighbor_alignment",
+        "rb_delta_neighbor_gap_mae",
+        "rb_delta_highfreq_ratio",
+        "rb_delta_trend_alignment",
+    ],
 }
 
 
