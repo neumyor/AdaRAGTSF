@@ -23,7 +23,6 @@ from tools.learn_hardness_selectors import (
     BASE_FEATURE_COLUMNS,
     OPTIONAL_FEATURE_GROUPS,
     PREDICTION_DELTA_FEATURE_COLUMNS,
-    _augment_design_matrix,
 )
 
 
@@ -125,6 +124,31 @@ def _minmax(x: np.ndarray) -> np.ndarray:
     return ((x - lo) / (hi - lo)).astype(np.float32)
 
 
+def _augment_for_ablation(x: np.ndarray) -> np.ndarray:
+    base = np.asarray(x, dtype=np.float32)
+    ts_hardness = base[:, 0]
+    ts_local_risk = base[:, 1]
+    raw_local_risk = base[:, 4]
+    if base.shape[1] >= len(BASE_FEATURE_COLUMNS) + len(PREDICTION_DELTA_FEATURE_COLUMNS):
+        pred_delta_mae = base[:, 6]
+        pred_delta_mse = base[:, 7]
+    else:
+        pred_delta_mae = np.zeros(base.shape[0], dtype=np.float32)
+        pred_delta_mse = np.zeros(base.shape[0], dtype=np.float32)
+    interactions = np.stack(
+        [
+            ts_local_risk * pred_delta_mae,
+            raw_local_risk * pred_delta_mae,
+            ts_hardness * pred_delta_mae,
+            ts_local_risk * pred_delta_mse,
+            pred_delta_mae / np.clip(ts_local_risk, 1.0e-6, None),
+            pred_delta_mae / np.clip(raw_local_risk, 1.0e-6, None),
+        ],
+        axis=1,
+    ).astype(np.float32)
+    return np.concatenate([base, interactions], axis=1)
+
+
 def _fit_fast_selectors(
     x_cal: np.ndarray,
     error_cal: np.ndarray,
@@ -133,8 +157,8 @@ def _fit_fast_selectors(
     raw_local_risk: np.ndarray,
 ) -> Dict[str, np.ndarray]:
     alphas = np.logspace(-4, 4, 17)
-    x_cal_aug = _augment_design_matrix(x_cal)
-    x_test_aug = _augment_design_matrix(x_test)
+    x_cal_aug = _augment_for_ablation(x_cal)
+    x_test_aug = _augment_for_ablation(x_test)
     error_model = make_pipeline(StandardScaler(), RidgeCV(alphas=alphas))
     gain_model = make_pipeline(StandardScaler(), RidgeCV(alphas=alphas))
     error_model.fit(x_cal_aug, error_cal)

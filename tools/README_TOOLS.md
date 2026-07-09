@@ -29,6 +29,11 @@ they can be summarized later.
   using validation retrieval-gain calibration.
 - `augment_scores_with_prediction_delta.py`: appends baseline-vs-retrieval
   prediction-delta features for retrieval-aware selector learning.
+- `augment_scores_with_auxiliary_features.py`: appends timestamp, prediction
+  window-position, local-regime, channel, and retrieval-neighbor diagnostic
+  features to TS-Hardness score files.
+- `evaluate_auxiliary_feature_ablation.py`: runs fast final/exploratory
+  feature-group ablations for retrieval-beneficial hard-bucket selection.
 
 ## Helper Modules
 
