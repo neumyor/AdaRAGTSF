@@ -1,0 +1,81 @@
+method:
+  name: final_retrieval_beneficial_ts_hardness
+  objective: >
+    Select hard buckets where retrieval augmentation is expected to deliver
+    larger forecasting improvement, using only deployable label-free test-time
+    features plus calibration-split outcomes.
+
+data:
+  score_inputs:
+    - ts_hardness
+    - ts_local_risk
+    - ts_novelty
+    - ts_n_eff
+    - raw_local_risk
+    - raw_novelty
+  auxiliary_inputs:
+    prediction_delta:
+      - pred_delta_mae
+      - pred_delta_mse
+    timestamp:
+      - input_end_hour_phase
+      - input_end_day_of_week_phase
+      - input_end_month_phase
+      - prediction_start_hour_phase
+      - prediction_start_day_of_week_phase
+      - prediction_horizon_hour_phase_mean
+      - prediction_horizon_day_of_week_phase_mean
+    prediction_window_position:
+      - split_position_fraction
+      - prediction_crosses_day
+      - prediction_crosses_week
+      - prediction_crosses_month
+      - input_end_hour_to_day_end
+    regime:
+      - input_abs_level_mean
+      - input_std_mean
+      - input_abs_slope_mean
+      - input_diff_std_mean
+      - input_half_shift_abs_mean
+      - input_recent_shift_abs_mean
+
+selector_family:
+  calibration_targets:
+    baseline_error: baseline prediction MAE on calibration split
+    retrieval_gain: baseline MAE minus retrieval MAE on calibration split
+    positive_gain: retrieval_gain > 0
+  deployable_selectors:
+    - raw_local_risk
+    - ts_hardness
+    - learned_error_ridge
+    - learned_gain_ridge
+    - learned_gain_positive
+    - learned_benefit_blend
+    - learned_error_gain_product
+    - learned_top_gain_hgb
+    - learned_final_blend
+
+policy:
+  default_feature_groups:
+    - prediction_delta
+    - timestamp
+    - prediction_window_position
+    - regime
+  dataset_notes:
+    Weather: timestamp, position, and regime are all valid candidates.
+    ETTh1: timestamp and position are preferred; regime is mainly a broad-bucket candidate.
+    ETTm1: use prediction_delta and local risk conservatively; regime is broad-bucket only.
+  selection_rule: >
+    On calibration data, compare candidate selector families by hard-bucket
+    retrieval-gain gap to calibration oracle true-error buckets. Use the
+    chosen selector to rank test/deployment samples. Do not use test labels or
+    test true error.
+
+ablation_variants:
+  - structural_only
+  - plus_prediction_delta
+  - plus_timestamp
+  - plus_position
+  - plus_regime
+  - final_no_regime
+  - final_full

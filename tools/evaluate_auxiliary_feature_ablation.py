@@ -19,7 +19,37 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from tools.compare_retrieval_gain_by_hardness import _aligned_arrays, _top_indices
-from tools.learn_hardness_selectors import OPTIONAL_FEATURE_GROUPS, _augment_design_matrix, _feature_columns
+from tools.learn_hardness_selectors import (
+    BASE_FEATURE_COLUMNS,
+    OPTIONAL_FEATURE_GROUPS,
+    PREDICTION_DELTA_FEATURE_COLUMNS,
+    _augment_design_matrix,
+)
+
+
+FINAL_ABLATIONS = {
+    "structural_only": [],
+    "plus_prediction_delta": ["prediction_delta"],
+    "plus_timestamp": ["prediction_delta", "timestamp"],
+    "plus_position": ["prediction_delta", "position"],
+    "plus_regime": ["prediction_delta", "regime"],
+    "final_no_regime": ["prediction_delta", "timestamp", "position"],
+    "final_full": ["prediction_delta", "timestamp", "position", "regime"],
+}
+
+
+EXPLORATORY_ABLATIONS = {
+    "pred_delta": ["prediction_delta"],
+    "plus_timestamp": ["prediction_delta", "timestamp"],
+    "plus_position": ["prediction_delta", "position"],
+    "plus_regime": ["prediction_delta", "regime"],
+    "plus_channel": ["prediction_delta", "channel"],
+    "plus_neighbor": ["prediction_delta", "neighbor"],
+    "time_all": ["prediction_delta", "timestamp", "position"],
+    "dynamics_all": ["prediction_delta", "regime", "channel"],
+    "deployable_all": ["prediction_delta", "timestamp", "position", "regime", "channel"],
+    "all_with_neighbor": ["prediction_delta", "timestamp", "position", "regime", "channel", "neighbor"],
+}
 
 
 def parse_args() -> argparse.Namespace:
@@ -32,6 +62,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--calibration-split", default="val")
     ap.add_argument("--test-split", default="test")
     ap.add_argument("--metric", default="mae", choices=["mae", "mse", "rmse"])
+    ap.add_argument("--variant-set", default="final", choices=["final", "exploratory"])
     ap.add_argument("--output", required=True, type=Path)
     return ap.parse_args()
 
@@ -64,6 +95,16 @@ def _features(data: Dict[str, np.ndarray], columns: List[str]) -> np.ndarray:
                 arr = np.zeros_like(data["oracle_true_error"], dtype=np.float32)
         values.append(np.asarray(arr, dtype=np.float32))
     return np.stack(values, axis=1).astype(np.float32)
+
+
+def _columns_for_groups(groups: Iterable[str]) -> List[str]:
+    columns = list(BASE_FEATURE_COLUMNS)
+    for group in groups:
+        if group == "prediction_delta":
+            columns.extend(PREDICTION_DELTA_FEATURE_COLUMNS)
+        else:
+            columns.extend(OPTIONAL_FEATURE_GROUPS[group])
+    return columns
 
 
 def _rank01(x: np.ndarray) -> np.ndarray:
@@ -169,23 +210,14 @@ def evaluate(
     calibration_split: str,
     test_split: str,
     metric: str,
+    variant_set: str = "final",
 ) -> Dict:
     cal = _load_supervision(calibration_score_file, baseline_results, retrieval_results, calibration_split, metric)
     test = _load_supervision(test_score_file, baseline_results, retrieval_results, test_split, metric)
-    ablations = {
-        "pred_delta": ["prediction_delta"],
-        "plus_timestamp": ["prediction_delta", "timestamp"],
-        "plus_position": ["prediction_delta", "position"],
-        "plus_regime": ["prediction_delta", "regime"],
-        "plus_channel": ["prediction_delta", "channel"],
-        "plus_neighbor": ["prediction_delta", "neighbor"],
-        "time_all": ["prediction_delta", "timestamp", "position"],
-        "dynamics_all": ["prediction_delta", "regime", "channel"],
-        "deployable_all": ["prediction_delta", "timestamp", "position", "regime", "channel"],
-        "all_with_neighbor": ["prediction_delta", "timestamp", "position", "regime", "channel", "neighbor"],
-    }
+    ablations = FINAL_ABLATIONS if variant_set == "final" else EXPLORATORY_ABLATIONS
     report = {
         "dataset": dataset,
+        "variant_set": variant_set,
         "calibration_score_file": str(calibration_score_file),
         "test_score_file": str(test_score_file),
         "num_calibration": int(cal["indices"].shape[0]),
@@ -212,7 +244,7 @@ def evaluate(
         "oracle_true_error": test["oracle_true_error"],
     }
     for name, groups in ablations.items():
-        columns = _feature_columns(groups)
+        columns = _columns_for_groups(groups)
         x_cal = _features(cal, columns)
         x_test = _features(test, columns)
         learned = _fit_fast_selectors(
@@ -254,6 +286,7 @@ def main() -> None:
         calibration_split=args.calibration_split,
         test_split=args.test_split,
         metric=args.metric,
+        variant_set=args.variant_set,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
