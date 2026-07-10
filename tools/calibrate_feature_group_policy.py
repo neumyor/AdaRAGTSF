@@ -31,6 +31,18 @@ def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Select feature group and selector using calibration data only.")
     ap.add_argument("--dataset", required=True)
     ap.add_argument("--calibration-score-file", required=True, type=Path)
+    ap.add_argument(
+        "--policy-train-score-file",
+        type=Path,
+        default=None,
+        help="Optional train score file used to train candidate selectors.",
+    )
+    ap.add_argument(
+        "--policy-select-score-file",
+        type=Path,
+        default=None,
+        help="Optional validation score file used only to select the feature group and selector.",
+    )
     ap.add_argument("--test-score-file", required=True, type=Path)
     ap.add_argument("--baseline-results", required=True, type=Path)
     ap.add_argument("--retrieval-results", required=True, type=Path)
@@ -52,6 +64,21 @@ def _load_data(score_file: Path, baseline_results: Path, retrieval_results: Path
     data["oracle_gain"] = gain
     data["oracle_error_gain"] = (data["baseline_mae"] * np.maximum(gain, 0.0)).astype(np.float32)
     return data
+
+
+def _concat_data(items: Iterable[Dict[str, np.ndarray]]) -> Dict[str, np.ndarray]:
+    data_list = list(items)
+    if not data_list:
+        raise ValueError("At least one data dictionary is required.")
+    keys = set(data_list[0])
+    for data in data_list[1:]:
+        keys &= set(data)
+    out: Dict[str, np.ndarray] = {}
+    for key in sorted(keys):
+        values = [data[key] for data in data_list if isinstance(data.get(key), np.ndarray)]
+        if len(values) == len(data_list) and values[0].ndim >= 1:
+            out[key] = np.concatenate(values, axis=0)
+    return out
 
 
 def _chronological_train_select_split(n: int, selection_fraction: float) -> Tuple[np.ndarray, np.ndarray]:
@@ -160,6 +187,40 @@ def select_policy(
     return choices
 
 
+def select_policy_from_train_select(
+    train_data: Dict[str, np.ndarray],
+    select_data: Dict[str, np.ndarray],
+    percents: Iterable[int],
+    oracle_targets: Iterable[str],
+) -> Dict[str, Dict[str, Dict]]:
+    train_rows = np.arange(train_data["indices"].shape[0], dtype=np.int64)
+    select_rows = np.arange(select_data["indices"].shape[0], dtype=np.int64)
+    choices: Dict[str, Dict[str, Dict]] = {}
+    for target in oracle_targets:
+        choices[target] = {}
+        for pct in percents:
+            candidates = []
+            for variant, groups in FINAL_ABLATIONS.items():
+                scores_by_selector = _fit_variant_selectors(
+                    train_data=train_data,
+                    target_data=select_data,
+                    train_rows=train_rows,
+                    target_rows=select_rows,
+                    groups=groups,
+                )
+                for selector, score in scores_by_selector.items():
+                    metrics = _candidate_gap(select_data, score, target, int(pct))
+                    candidates.append((metrics["abs_gap_to_oracle"], variant, selector, metrics))
+            candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+            choices[target][str(int(pct))] = {
+                "variant": candidates[0][1],
+                "feature_groups": list(FINAL_ABLATIONS[candidates[0][1]]),
+                "selector": candidates[0][2],
+                "selection_metrics": candidates[0][3],
+            }
+    return choices
+
+
 def _predict_selected_on_test(
     calibration_data: Dict[str, np.ndarray],
     test_data: Dict[str, np.ndarray],
@@ -212,11 +273,24 @@ def calibrate_and_export(
     oracle_targets: Iterable[str],
     selection_fraction: float,
     output_score_file: Path,
+    policy_train_score_file: Path | None = None,
+    policy_select_score_file: Path | None = None,
 ) -> Dict:
-    cal = _load_data(calibration_score_file, baseline_results, retrieval_results, calibration_split, metric)
+    if policy_train_score_file is not None or policy_select_score_file is not None:
+        if policy_train_score_file is None or policy_select_score_file is None:
+            raise ValueError("policy_train_score_file and policy_select_score_file must be provided together.")
+        train = _load_data(policy_train_score_file, baseline_results, retrieval_results, "train", metric)
+        select = _load_data(policy_select_score_file, baseline_results, retrieval_results, calibration_split, metric)
+        final_train = _concat_data([train, select])
+        choices = select_policy_from_train_select(train, select, percents, oracle_targets)
+        mode = "train_select"
+    else:
+        cal = _load_data(calibration_score_file, baseline_results, retrieval_results, calibration_split, metric)
+        final_train = cal
+        choices = select_policy(cal, percents, oracle_targets, selection_fraction)
+        mode = "split_calibration"
     test = _load_data(test_score_file, baseline_results, retrieval_results, test_split, metric)
-    choices = select_policy(cal, percents, oracle_targets, selection_fraction)
-    policy_scores = _predict_selected_on_test(cal, test, choices)
+    policy_scores = _predict_selected_on_test(final_train, test, choices)
     test_eval = _evaluate_policy_on_test(test, policy_scores, choices)
 
     test_payload = np.load(test_score_file, allow_pickle=False)
@@ -232,8 +306,9 @@ def calibrate_and_export(
         "calibration_split": calibration_split,
         "test_split": test_split,
         "metric": metric,
+        "policy_mode": mode,
         "selection_fraction": float(selection_fraction),
-        "num_calibration": int(cal["indices"].shape[0]),
+        "num_calibration": int(final_train["indices"].shape[0]),
         "num_test": int(test["indices"].shape[0]),
         "choices": choices,
         "test_evaluation": test_eval,
@@ -245,6 +320,8 @@ def main() -> None:
     report = calibrate_and_export(
         dataset=args.dataset,
         calibration_score_file=args.calibration_score_file.expanduser().resolve(),
+        policy_train_score_file=args.policy_train_score_file.expanduser().resolve() if args.policy_train_score_file else None,
+        policy_select_score_file=args.policy_select_score_file.expanduser().resolve() if args.policy_select_score_file else None,
         test_score_file=args.test_score_file.expanduser().resolve(),
         baseline_results=args.baseline_results.expanduser().resolve(),
         retrieval_results=args.retrieval_results.expanduser().resolve(),

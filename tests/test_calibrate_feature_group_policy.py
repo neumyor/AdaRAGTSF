@@ -74,3 +74,46 @@ def test_calibrate_feature_group_policy_exports_target_specific_scores(tmp_path:
     assert "policy_error_gain_top25" in payload.files
     assert set(report["choices"]) == {"true_error", "gain", "error_gain"}
     assert report["test_evaluation"]["gain"]["25"]["mae_improvement_pct"] > 0.0
+
+
+def test_calibrate_feature_group_policy_supports_train_select_mode(tmp_path: Path) -> None:
+    baseline = tmp_path / "baseline"
+    retrieval = tmp_path / "retrieval"
+    train_score = tmp_path / "scores" / "train.npz"
+    val_score = tmp_path / "scores" / "val.npz"
+    test_score = tmp_path / "scores" / "test.npz"
+    out_score = tmp_path / "out" / "policy_train_select.npz"
+
+    idx = np.arange(12, dtype=np.int64)
+    true = np.zeros((12, 1, 1), dtype=np.float32)
+    base = np.linspace(0.2, 1.3, 12, dtype=np.float32).reshape(-1, 1, 1)
+    retr = base.copy()
+    retr[-4:] *= 0.4
+
+    for split, offset in (("train", 0), ("val", 100), ("test", 200)):
+        split_idx = idx + offset
+        _write_bundle(baseline, split, base, true, split_idx)
+        _write_bundle(retrieval, split, retr, true, split_idx)
+        _write_scores({"train": train_score, "val": val_score, "test": test_score}[split], split_idx, np.linspace(0, 1, 12, dtype=np.float32))
+
+    report = calibrate_and_export(
+        dataset="toy",
+        calibration_score_file=val_score,
+        policy_train_score_file=train_score,
+        policy_select_score_file=val_score,
+        test_score_file=test_score,
+        baseline_results=baseline,
+        retrieval_results=retrieval,
+        calibration_split="val",
+        test_split="test",
+        metric="mae",
+        percents=[25],
+        oracle_targets=["gain"],
+        selection_fraction=0.5,
+        output_score_file=out_score,
+    )
+
+    payload = np.load(out_score, allow_pickle=False)
+    assert report["policy_mode"] == "train_select"
+    assert report["num_calibration"] == 24
+    assert "policy_gain_top25" in payload.files
