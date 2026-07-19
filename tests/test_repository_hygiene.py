@@ -62,3 +62,16 @@ def test_legacy_retrieval_builders_are_removed() -> None:
 
     for rel_path in forbidden_builder_files:
         assert not (PROJECT_ROOT / rel_path).exists(), rel_path
+
+
+def test_removed_selector_policy_tools_do_not_exist() -> None:
+    forbidden_selector_tools = [
+        "tools/calibrate_feature_group_policy.py",
+        "tools/calibrate_selector_policy.py",
+        "tools/evaluate_auxiliary_feature_ablation.py",
+        "tests/test_calibrate_feature_group_policy.py",
+        "tests/test_calibrate_selector_policy.py",
+    ]
+
+    for rel_path in forbidden_selector_tools:
+        assert not (PROJECT_ROOT / rel_path).exists(), rel_path

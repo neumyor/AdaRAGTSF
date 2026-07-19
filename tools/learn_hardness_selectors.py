@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Learn calibrated hard-sample selectors from validation-set outcomes.
+"""Learn core calibrated hard-sample selectors from validation-set outcomes.
 
 The fixed TS-Hardness formula is intentionally deployable, but it can be
 misaligned with the bucket where retrieval augmentation actually helps. This
-tool learns lightweight calibration models on a labeled calibration split and
-exports additional test-set selectors:
+tool learns a small, deployable selector family on a labeled calibration split
+and exports test-set selector scores:
 
 - learned_error_ridge: predicts baseline model error.
 - learned_gain_ridge: predicts retrieval gain directly.
 - learned_gain_positive: predicts whether retrieval improves a sample.
-- learned_error_gain_blend: combines predicted error and predicted gain.
+- learned_benefit_blend: combines predicted error, gain, and gain probability.
+- learned_error_gain_product: prioritizes high-error samples with predicted gain.
+- learned_top_gain_hgb: predicts membership in the top retrieval-gain bucket.
+- learned_final_blend: conservative rank blend of local risk and gain signals.
 """
 from __future__ import annotations
 
@@ -21,7 +24,7 @@ from typing import Dict, Iterable, List, Tuple
 
 import numpy as np
 from scipy.stats import spearmanr
-from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression, RidgeCV
 from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.pipeline import make_pipeline
@@ -109,6 +112,22 @@ OPTIONAL_FEATURE_GROUPS = {
         "rb_delta_trend_alignment",
     ],
 }
+
+FIXED_SELECTOR_NAMES = [
+    "ts_hardness",
+    "ts_local_risk",
+    "raw_local_risk",
+]
+
+LEARNED_SELECTOR_NAMES = [
+    "learned_error_ridge",
+    "learned_gain_ridge",
+    "learned_gain_positive",
+    "learned_benefit_blend",
+    "learned_error_gain_product",
+    "learned_top_gain_hgb",
+    "learned_final_blend",
+]
 
 
 def parse_args() -> argparse.Namespace:
@@ -270,25 +289,6 @@ def _fit_models(x_cal: np.ndarray, error_cal: np.ndarray, gain_cal: np.ndarray):
     error_model.fit(x_aug, error_cal)
     gain_model.fit(x_aug, gain_cal)
 
-    error_hgb = HistGradientBoostingRegressor(
-        max_iter=40,
-        learning_rate=0.08,
-        max_leaf_nodes=7,
-        l2_regularization=0.05,
-        early_stopping=True,
-        random_state=2026,
-    )
-    gain_hgb = HistGradientBoostingRegressor(
-        max_iter=40,
-        learning_rate=0.08,
-        max_leaf_nodes=7,
-        l2_regularization=0.05,
-        early_stopping=True,
-        random_state=2027,
-    )
-    error_hgb.fit(x_aug, error_cal)
-    gain_hgb.fit(x_aug, gain_cal)
-
     positive = (gain_cal > 0).astype(np.int64)
     if np.unique(positive).shape[0] < 2:
         positive_model = None
@@ -298,22 +298,6 @@ def _fit_models(x_cal: np.ndarray, error_cal: np.ndarray, gain_cal: np.ndarray):
             LogisticRegression(max_iter=1000, class_weight="balanced", random_state=2026),
         )
         positive_model.fit(x_aug, positive)
-
-    top_error = np.zeros_like(positive)
-    k_error = max(1, int(np.ceil(positive.shape[0] * 0.10)))
-    top_error[np.argsort(error_cal)[::-1][:k_error]] = 1
-    if np.unique(top_error).shape[0] < 2:
-        top_error_model = None
-    else:
-        top_error_model = HistGradientBoostingClassifier(
-            max_iter=40,
-            learning_rate=0.08,
-            max_leaf_nodes=7,
-            l2_regularization=0.05,
-            early_stopping=True,
-            random_state=2029,
-        )
-        top_error_model.fit(x_aug, top_error)
 
     top_gain = np.zeros_like(positive)
     k_gain = max(1, int(np.ceil(positive.shape[0] * 0.10)))
@@ -331,7 +315,7 @@ def _fit_models(x_cal: np.ndarray, error_cal: np.ndarray, gain_cal: np.ndarray):
         )
         top_gain_model.fit(x_aug, top_gain)
 
-    return error_model, gain_model, positive_model, error_hgb, gain_hgb, top_gain_model, top_error_model
+    return error_model, gain_model, positive_model, top_gain_model
 
 
 def _safe_spearman(a: np.ndarray, b: np.ndarray) -> float:
@@ -380,15 +364,7 @@ def learn_and_export(
         feature_columns,
     )
 
-    (
-        error_model,
-        gain_model,
-        positive_model,
-        error_hgb,
-        gain_hgb,
-        top_gain_model,
-        top_error_model,
-    ) = _fit_models(x_cal, error_cal, gain_cal)
+    error_model, gain_model, positive_model, top_gain_model = _fit_models(x_cal, error_cal, gain_cal)
     x_test_aug = _augment_design_matrix(x_test)
     pred_error = error_model.predict(x_test_aug).astype(np.float32)
     pred_gain = gain_model.predict(x_test_aug).astype(np.float32)
@@ -397,38 +373,14 @@ def learn_and_export(
     else:
         pred_positive = positive_model.predict_proba(x_test_aug)[:, 1].astype(np.float32)
 
-    pred_error_hgb = error_hgb.predict(x_test_aug).astype(np.float32)
-    pred_gain_hgb = gain_hgb.predict(x_test_aug).astype(np.float32)
     if top_gain_model is None:
         pred_top_gain_hgb = np.full_like(pred_gain, fill_value=0.10)
     else:
         pred_top_gain_hgb = top_gain_model.predict_proba(x_test_aug)[:, 1].astype(np.float32)
-    if top_error_model is None:
-        pred_top_error_hgb = np.full_like(pred_gain, fill_value=0.10)
-    else:
-        pred_top_error_hgb = top_error_model.predict_proba(x_test_aug)[:, 1].astype(np.float32)
 
-    pred_blend = (_minmax(pred_error) + _minmax(pred_gain)) / 2.0
     pred_benefit_blend = (_minmax(pred_error) + _minmax(pred_gain) + _minmax(pred_positive)) / 3.0
     pred_error_gain_product = _minmax(pred_error) * _minmax(pred_gain)
-    pred_hgb_blend = (_minmax(pred_error_hgb) + _minmax(pred_gain_hgb) + _minmax(pred_top_gain_hgb)) / 3.0
-    pred_hgb_product = _minmax(pred_error_hgb) * _minmax(pred_gain_hgb)
-    pred_oracle_like_blend = (
-        _minmax(pred_top_error_hgb)
-        + _minmax(pred_error_hgb)
-        + _minmax(pred_gain_hgb)
-    ) / 3.0
     payload = {key: test_scores[key][test_rows] for key in test_scores.files if key != "query_indices"}
-    consensus_inputs = [
-        payload["ts_local_risk"],
-        payload["raw_local_risk"],
-        payload.get("pred_delta_mae", np.zeros_like(pred_gain)),
-        pred_error,
-        pred_gain,
-        pred_error_hgb,
-        pred_gain_hgb,
-    ]
-    pred_rank_consensus = np.mean([_rank01(v) for v in consensus_inputs], axis=0).astype(np.float32)
     final_blend_inputs = [
         payload["raw_local_risk"],
         pred_gain,
@@ -442,44 +394,17 @@ def learn_and_export(
             "learned_error_ridge": pred_error,
             "learned_gain_ridge": pred_gain,
             "learned_gain_positive": pred_positive,
-            "learned_error_gain_blend": pred_blend.astype(np.float32),
             "learned_benefit_blend": pred_benefit_blend.astype(np.float32),
             "learned_error_gain_product": pred_error_gain_product.astype(np.float32),
-            "learned_error_hgb": pred_error_hgb,
-            "learned_gain_hgb": pred_gain_hgb,
             "learned_top_gain_hgb": pred_top_gain_hgb,
-            "learned_top_error_hgb": pred_top_error_hgb,
-            "learned_hgb_blend": pred_hgb_blend.astype(np.float32),
-            "learned_hgb_product": pred_hgb_product.astype(np.float32),
-            "learned_oracle_like_blend": pred_oracle_like_blend.astype(np.float32),
-            "learned_rank_consensus": pred_rank_consensus,
             "learned_final_blend": pred_final_blend,
         }
     )
     output_score_file.parent.mkdir(parents=True, exist_ok=True)
     np.savez(output_score_file, **payload)
 
-    selectors = {
-        "ts_hardness": payload["ts_hardness"],
-        "ts_local_risk": payload["ts_local_risk"],
-        "raw_local_risk": payload["raw_local_risk"],
-        "learned_error_ridge": pred_error,
-        "learned_gain_ridge": pred_gain,
-        "learned_gain_positive": pred_positive,
-        "learned_error_gain_blend": pred_blend,
-        "learned_benefit_blend": pred_benefit_blend,
-        "learned_error_gain_product": pred_error_gain_product,
-        "learned_error_hgb": pred_error_hgb,
-        "learned_gain_hgb": pred_gain_hgb,
-        "learned_top_gain_hgb": pred_top_gain_hgb,
-        "learned_top_error_hgb": pred_top_error_hgb,
-        "learned_hgb_blend": pred_hgb_blend,
-        "learned_hgb_product": pred_hgb_product,
-        "learned_oracle_like_blend": pred_oracle_like_blend,
-        "learned_rank_consensus": pred_rank_consensus,
-        "learned_final_blend": pred_final_blend,
-        "oracle_true_error": error_test,
-    }
+    selectors = {name: payload[name] for name in FIXED_SELECTOR_NAMES + LEARNED_SELECTOR_NAMES}
+    selectors["oracle_true_error"] = error_test
 
     report = {
         "dataset": dataset,
@@ -501,6 +426,8 @@ def learn_and_export(
             "positive_gain_rate": float(np.mean(gain_test > 0)),
         },
         "selector_quality": {},
+        "fixed_selectors": FIXED_SELECTOR_NAMES,
+        "learned_selectors": LEARNED_SELECTOR_NAMES,
         "feature_groups": selected_feature_groups,
         "feature_columns": feature_columns,
     }

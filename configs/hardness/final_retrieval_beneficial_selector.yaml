@@ -1,5 +1,5 @@
 method:
-  name: final_retrieval_beneficial_ts_hardness
+  name: core_retrieval_beneficial_ts_hardness
   objective: >
     Select hard buckets where retrieval augmentation is expected to deliver
     larger forecasting improvement, using only deployable label-free test-time
@@ -52,9 +52,11 @@ selector_family:
     baseline_error: baseline prediction MAE on calibration split
     retrieval_gain: baseline MAE minus retrieval MAE on calibration split
     positive_gain: retrieval_gain > 0
-  deployable_selectors:
+  fixed_selectors:
     - raw_local_risk
     - ts_hardness
+    - ts_local_risk
+  learned_selectors:
     - learned_error_ridge
     - learned_gain_ridge
     - learned_gain_positive
@@ -63,29 +65,12 @@ selector_family:
     - learned_top_gain_hgb
     - learned_final_blend
 
-policy:
+usage:
+  train_tool: tools/learn_hardness_selectors.py
+  evaluation_tool: tools/compare_retrieval_gain_by_hardness.py
   default_feature_groups:
     - prediction_delta
-    - timestamp
-    - prediction_window_position
-    - regime
-  dataset_notes:
-    Weather: timestamp, position, and regime are all valid candidates.
-    ETTh1: timestamp and position are preferred; regime is mainly a broad-bucket candidate.
-    ETTm1: use prediction_delta and local risk conservatively; regime is broad-bucket only.
-  selection_rule: >
-    On calibration data, compare candidate selector families by hard-bucket
-    retrieval-gain gap to calibration oracle true-error buckets. Use the
-    chosen selector to rank test/deployment samples. Do not use test labels or
-    test true error.
-
-ablation_variants:
-  - structural_only
-  - plus_prediction_delta
-  - plus_timestamp
-  - plus_position
-  - plus_regime
-    - final_no_regime
-    - final_full
-    - benefit_neighbors
-    - benefit_full
+  notes: >
+    This config intentionally excludes policy selectors, fast selector variants,
+    and feature-group ablation policies. Compare the fixed and learned selector
+    scores directly in hard-bucket retrieval-gain reports.

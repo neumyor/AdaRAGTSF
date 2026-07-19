@@ -24,12 +24,7 @@ they can be summarized later.
   improvements on hard buckets selected by TS-Hardness, local risk, raw local
   risk, and oracle prediction-error difficulty.
 - `learn_hardness_selectors.py`: trains validation-calibrated error/gain
-  selectors and exports learned test-set hardness scores.
-- `calibrate_selector_policy.py`: chooses a selector per top-percent bucket
-  using validation retrieval-gain calibration.
-- `calibrate_feature_group_policy.py`: chooses the feature-group variant and
-  selector from a chronological validation train/select split, then evaluates
-  test once for true-error, gain, and error-gain oracle targets.
+  selectors and exports the core learned test-set selector scores.
 - `augment_scores_with_prediction_delta.py`: appends baseline-vs-retrieval
   prediction-delta features for retrieval-aware selector learning.
 - `augment_scores_with_auxiliary_features.py`: appends timestamp, prediction
@@ -37,8 +32,11 @@ they can be summarized later.
   features to TS-Hardness score files. It also appends `rb_*`
   retrieval-benefit features based on approximate training-neighbor quality and
   retrieval prediction-delta direction.
-- `evaluate_auxiliary_feature_ablation.py`: runs fast final/exploratory
-  feature-group ablations for retrieval-beneficial hard-bucket selection.
+
+Selector policy scripts and fast ablation selectors were removed to keep the
+project focused on the core fixed/learned selector family. Use
+`learn_hardness_selectors.py` to export selector scores, then pass selected
+score names to `compare_retrieval_gain_by_hardness.py`.
 
 ## Helper Modules
 
