@@ -1,0 +1,26 @@
+experiment:
+  id: MCG-OPT3-PARETO-TARGET-RAG
+  base_experiment_dir: ./outputs/model_conditioned_gap_poc/MCG-POC-ETTh1/bc55c60c0574
+  seed: 2026
+
+# The 0.35 point is the most conservative shared Pareto point that keeps
+# oracle-normalized coverage recovery above 50% for both forecasting models.
+selection:
+  forecast_consistency_quantile: 0.35
+
+retrieval:
+  structural_pool: 64
+  rerank_topk: 8
+  beta_grid: [0.10, 0.25, 0.50]
+
+offline_gates:
+  min_pseudo_label_improvement: 0.02
+  min_oracle_coverage_recovery: 0.50
+
+validation_gates:
+  min_replay_relative_improvement: 0.005
+  min_recovery_fraction: 0.20
+  max_overall_mae_degradation: 0.005
+
+output:
+  root: ./outputs/model_conditioned_gap_optimization

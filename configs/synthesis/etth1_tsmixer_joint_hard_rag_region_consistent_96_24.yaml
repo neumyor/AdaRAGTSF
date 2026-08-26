@@ -1,0 +1,88 @@
+experiment:
+  id: JHR-OPT2-REGION-CONSISTENT-ETTh1
+  dataset_label: ETTh1
+  seeds: [2024, 2025, 2026]
+  seed: 2026
+  role: full-data joint hard-region RAG augmentation with same-region causal neighbors; test is never loaded
+
+source_artifacts:
+  baseline_results: ./outputs/runs/long_term_forecast_resources_etth1_tsmixer_96_24_TSMixer_ETTh1_tsh_validation_ftM_sl96_ll48_pl24_0/results
+  retrieval_results: ./outputs/runs/long_term_forecast_resources_etth1_raf_tsmixer_context_concat_96_24_RetrievalAugmentedForecaster_ETTh1_tsh_validation_retrieval_aug_ftM_sl96_ll48_pl24_0/results
+
+data:
+  data: ETTh1
+  root_path: ./resources/all_datasets/ETT/
+  data_path: ETTh1.csv
+  features: M
+  target: OT
+  freq: h
+  embed: timeF
+  channel_limit: -1
+  augmentation_ratio: 0.0
+
+window:
+  seq_len: 96
+  label_len: 48
+  pred_len: 24
+
+joint_space:
+  data_pca_dimensions: 8
+  model_pca_dimensions: 8
+  history_scale_floor_quantile: 0.05
+  clusters: 20
+  kmeans_n_init: 20
+  min_development_cluster_count: 40
+  target_development_fraction: 0.20
+  hard_percent: 20.0
+  validation_development_fraction: 0.50
+  temporal_gap_windows: 120
+
+retrieval:
+  topk: 8
+  strict_complete_window_causal: true
+  query_chunk_size: 256
+  require_same_joint_cluster: true
+
+synthesis:
+  alpha: 0.10
+  neighbor_selection: future_consistent
+  target_mode: mixed_future
+  auxiliary_batch_size: 64
+  auxiliary_loss_weight: 0.01
+
+model:
+  name: TSMixer
+  d_model: 32
+  dropout: 0.1
+  e_layers: 1
+
+training:
+  optimizer: Adam
+  learning_rate: 0.001
+  loss: MSE
+  batch_size: 256
+  eval_batch_size: 512
+  fixed_updates: 1000
+  fixed_update_sampling: shuffled_cycles_without_replacement
+  scheduler: none
+  early_stopping: false
+  torch_num_threads: 4
+
+gates:
+  region_confirm_error_lift_min: 1.03
+  region_confirm_hard_enrichment_min: 1.15
+  region_confirm_rag_improvement_min_pct: 3.0
+  region_confirm_rag_gain_enrichment_min: 1.10
+  augmentation_target_improvement_vs_base_min_pct: 1.0
+  augmentation_overall_improvement_vs_base_min_pct: 0.0
+  augmentation_target_improvement_vs_replay_min_pct: 0.0
+  augmentation_target_improvement_vs_generic_min_pct: 0.0
+  augmentation_positive_seeds_vs_base_min: 2
+  augmentation_head_degradation_max_pct: 0.5
+
+evaluation:
+  bootstrap_replicates: 1000
+  bootstrap_block_length: 120
+
+output:
+  root: ./outputs/joint_hard_rag_poc

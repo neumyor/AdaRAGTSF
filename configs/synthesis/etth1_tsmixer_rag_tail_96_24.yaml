@@ -1,0 +1,76 @@
+experiment:
+  id: SYN-E1C
+  dataset_label: ETTh1
+  seeds: [2024, 2025, 2026]
+  augmentation_selection_seed: 1337
+
+data:
+  data: ETTh1
+  root_path: ./resources/all_datasets/ETT/
+  data_path: ETTh1.csv
+  features: M
+  target: OT
+  freq: h
+  embed: timeF
+  channel_limit: -1
+  augmentation_ratio: 0.0
+
+window:
+  seq_len: 96
+  label_len: 48
+  pred_len: 24
+
+tail:
+  percent: 20.0
+  oof_folds: 3
+  oof_warmup_fraction: 0.4
+  oof_updates: 300
+  hardness_ridge_alpha: 10.0
+  train_seed_hardness: direct_blocked_oof_error
+  evaluation_hardness: ridge_from_history_to_oof_error
+  primary_seed_mask: union
+
+retrieval:
+  topk: 8
+  kb_stride: 8
+  query_chunk_size: 256
+  strict_complete_window_causal: true
+
+synthesis:
+  budget_ratio: 1.0
+  lambda_min: 0.6
+  lambda_max: 0.9
+  neighbor_count_min: 2
+  neighbor_count_max: 4
+  dirichlet_alpha: 1.0
+  residual_noise_ratio: 0.0
+  generic_candidates: [jitter, scaling, global_mixup]
+  jitter_ratio: 0.03
+  scaling_std: 0.10
+
+model:
+  name: TSMixer
+  d_model: 32
+  dropout: 0.1
+  e_layers: 1
+
+training:
+  optimizer: Adam
+  learning_rate: 0.001
+  loss: MSE
+  batch_size: 256
+  eval_batch_size: 512
+  fixed_updates: 1000
+  fixed_update_sampling: shuffled_cycles_without_replacement
+  baseline_epochs: 30
+  scheduler: none
+  early_stopping: false
+  torch_num_threads: 4
+
+evaluation:
+  bootstrap_replicates: 1000
+  bootstrap_block_length: 120
+  tail_percents: [10, 20, 30]
+
+output:
+  root: ./outputs

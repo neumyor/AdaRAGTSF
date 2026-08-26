@@ -1,5 +1,21 @@
 # Experiment Status
 
+> **Research direction notice:** the active question is how to use
+> model-conditioned transition gaps for query-specific inference-time RAG.
+> The current protocol and
+> results are maintained in
+> [`MODEL_CONDITIONED_DATA_GAP_LOG.md`](MODEL_CONDITIONED_DATA_GAP_LOG.md).
+> This page remains a legacy evidence map and is not a synthesis result table.
+
+Current decision (2026-08-25): static training-time CDRAG remains no-go, but the
+query-conditioned inference-time direction passed its POC. Time-RAG with alpha
+`0.1`, selected only on ETTh1 validation development, improved frozen ETTm2
+risk-target/overall MAE by `4.343%/0.970%` for TSMixer and `1.155%/0.253%` for
+SegRNN, beating Base, latent-only RAG, and model-consensus RAG in both models.
+No model parameters were updated and test was not constructed or read. The
+current gate is a label-free batch/transductive inference GO; a fixed-threshold
+streaming confirmation is still required before final test evaluation.
+
 This page summarizes the current evidence map for the hard-sample retrieval
 study. Raw historical logs are not committed; regenerate comparable artifacts
 under `outputs/` when updating these conclusions. Positive percentages mean

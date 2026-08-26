@@ -1,0 +1,84 @@
+experiment:
+  id: TATR-BACKTEST-ETTM2-FROZEN
+  seed: 2026
+  role: frozen ETTm2 train-internal donor backtest; no validation or test access
+
+datasets:
+  ETTm2:
+    data: ETTm2
+    root_path: ./resources/all_datasets/ETT/
+    data_path: ETTm2.csv
+    features: M
+    target: OT
+    freq: t
+    embed: timeF
+    evaluation_stride: 4
+
+combinations:
+  - dataset: ETTm2
+    model: TSMixer
+    role: frozen_cross_dataset_confirmation
+  - dataset: ETTm2
+    model: SegRNN
+    role: frozen_cross_model_confirmation
+
+window:
+  seq_len: 96
+  label_len: 48
+  pred_len: 24
+
+models:
+  TSMixer:
+    d_model: 32
+    dropout: 0.1
+    e_layers: 1
+  SegRNN:
+    d_model: 32
+    dropout: 0.1
+    seg_len: 12
+
+training:
+  fixed_updates: 600
+  batch_size: 256
+  eval_batch_size: 512
+  learning_rate: 0.001
+  torch_num_threads: 4
+
+synthesis:
+  auxiliary_batch_size: 64
+  auxiliary_loss_weight: 0.01
+
+backtest:
+  fold_scaling: past_reference_unique_timesteps
+  folds:
+    - reference_end_fraction: 0.55
+      query_end_fraction: 0.65
+    - reference_end_fraction: 0.70
+      query_end_fraction: 0.80
+    - reference_end_fraction: 0.85
+      query_end_fraction: 0.95
+  representation_pool_bins: 8
+  latent_pca_dimensions: 16
+  latent_candidates: 64
+  selected_neighbors: 8
+  transition_novelty_neighbors: 16
+  minimum_novelty_neighbors: 8
+  transition_scale_floor_quantile: 0.20
+  calendar_weight: 0.50
+  recency_weight: 0.50
+  model_consensus_weight: 0.50
+  mc_dropout_passes: 8
+  risk_percent: 20.0
+  query_chunk_size: 256
+
+gates:
+  time_prototype_improvement_vs_latent_min_pct: 2.0
+  time_donor_improvement_vs_latent_min_pct: 1.0
+  consensus_improvement_vs_rarity_min_pct: 5.0
+  consensus_improvement_vs_time_min_pct: 0.0
+  positive_time_folds_min: 2
+  risk_error_spearman_min: 0.10
+  risk_hard_enrichment_min: 1.15
+
+output:
+  root: ./outputs/time_aware_transition_backtest

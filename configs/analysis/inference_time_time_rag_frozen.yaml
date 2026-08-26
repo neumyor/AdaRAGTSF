@@ -1,0 +1,87 @@
+experiment:
+  id: ITRAG-TIME-FROZEN-V1
+  seed: 2026
+  role: frozen query-conditioned Time-RAG confirmation; no parameter updates and no test access
+  primary_method: Time-RAG
+  fixed_alpha: 0.10
+  source_development: ./outputs/inference_time_consensus_rag/ITRAG-POC-V1/098c3b6f77ba/summary.json
+
+datasets:
+  ETTh1:
+    data: ETTh1
+    root_path: ./resources/all_datasets/ETT/
+    data_path: ETTh1.csv
+    features: M
+    target: OT
+    freq: h
+    embed: timeF
+  ETTm2:
+    data: ETTm2
+    root_path: ./resources/all_datasets/ETT/
+    data_path: ETTm2.csv
+    features: M
+    target: OT
+    freq: t
+    embed: timeF
+
+combinations:
+  - dataset: ETTh1
+    model: TSMixer
+    role: same_dataset_confirmation
+    anchor_root: ./outputs/consensus_donor_rag/CDRAG-POC-V1/af7d557603ea/combinations/ETTh1/TSMixer/anchor
+  - dataset: ETTm2
+    model: TSMixer
+    role: frozen_cross_dataset_confirmation
+    anchor_root: ./outputs/consensus_donor_rag/CDRAG-FROZEN-ETTM2-V1/cb42ce10fd80/combinations/ETTm2/TSMixer/anchor
+  - dataset: ETTm2
+    model: SegRNN
+    role: frozen_cross_model_confirmation
+    anchor_root: ./outputs/consensus_donor_rag/CDRAG-FROZEN-ETTM2-V1/cb42ce10fd80/combinations/ETTm2/SegRNN/anchor
+
+window:
+  seq_len: 96
+  label_len: 48
+  pred_len: 24
+
+models:
+  TSMixer:
+    d_model: 32
+    dropout: 0.1
+    e_layers: 1
+  SegRNN:
+    d_model: 32
+    dropout: 0.1
+    seg_len: 12
+
+training:
+  batch_size: 256
+  eval_batch_size: 512
+  torch_num_threads: 4
+
+retrieval:
+  representation_pool_bins: 8
+  latent_pca_dimensions: 16
+  latent_candidates: 64
+  selected_neighbors: 8
+  transition_scale_floor_quantile: 0.20
+  calendar_weight: 0.50
+  recency_weight: 0.50
+  model_consensus_weight: 0.50
+  mc_dropout_passes: 8
+  risk_percent: 20.0
+  validation_development_fraction: 0.50
+  temporal_gap_windows: 120
+  scale_ratio_min: 0.67
+  scale_ratio_max: 1.50
+  query_chunk_size: 256
+
+gates:
+  risk_error_lift_min: 1.05
+  risk_hard_enrichment_min: 1.15
+  target_mae_improvement_vs_base_min_pct: 0.20
+  overall_mae_improvement_vs_base_min_pct: 0.0
+  target_advantage_vs_latent_min_pct: 0.0
+  target_advantage_vs_consensus_min_pct: 0.0
+
+output:
+  root: ./outputs/inference_time_consensus_rag

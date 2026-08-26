@@ -1,0 +1,33 @@
+experiment:
+  id: HARD-SPECIALIST-ROUTING-POC-V1
+  role: protect the full-data forecaster and route a RAG-synthetic specialist causally
+
+sources:
+  hard_specialist_root: ./outputs/hard_augmented_only_poc/HARD-AUG-ONLY-POC-V1/ee4f9aa9df94
+  inference_rag_root: ./outputs/inference_time_consensus_rag/ITRAG-TIME-FROZEN-V1/66113564ae49
+
+combinations:
+  - dataset: ETTh1
+    model: TSMixer
+    daily_cycle_windows: 24
+  - dataset: ETTm2
+    model: TSMixer
+    daily_cycle_windows: 96
+  - dataset: ETTm2
+    model: SegRNN
+    daily_cycle_windows: 96
+
+routing:
+  specialist_group: Synth-only
+  soft_alpha: 0.05
+  risk_quantile: 0.80
+  hysteresis_on_quantile: 0.85
+  hysteresis_off_quantile: 0.65
+  risk_components: [latent_distance, time_dispersion, uncertainty]
+
+evaluation:
+  hard_percent: 20.0
+  no_material_harm_tolerance_pct: 0.10
+
+output:
+  root: ./outputs/hard_specialist_routing_poc

@@ -49,13 +49,20 @@ class Dataset_ETT_hour(Dataset):
 
     def __read_data__(self):
         self.scaler = StandardScaler()
-        df_raw = pd.read_csv(os.path.join(self.root_path,
-                                          self.data_path))
-
         border1s = [0, 12 * 30 * 24 - self.seq_len, 12 * 30 * 24 + 4 * 30 * 24 - self.seq_len]
         border2s = [12 * 30 * 24, 12 * 30 * 24 + 4 * 30 * 24, 12 * 30 * 24 + 8 * 30 * 24]
+        # A train-only analysis should not even parse validation/test rows.
+        # Other split types still load the full source required by their borders.
+        read_rows = border2s[self.set_type] if self.set_type < 2 else None
+        df_raw = pd.read_csv(os.path.join(self.root_path,
+                                          self.data_path), nrows=read_rows)
+
         border1 = border1s[self.set_type]
         border2 = border2s[self.set_type]
+        # Absolute offsets let retrieval/synthesis tools reason about temporal
+        # overlap instead of treating split-local dataset indices as timestamps.
+        self.window_start_offset = int(border1)
+        self.window_end_offset = int(border2)
 
         if self.features == 'M' or self.features == 'MS':
             # 所有数据列（排除 date 列）
@@ -161,13 +168,16 @@ class Dataset_ETT_minute(Dataset):
 
     def __read_data__(self):
         self.scaler = StandardScaler()
-        df_raw = pd.read_csv(os.path.join(self.root_path,
-                                          self.data_path))
-
         border1s = [0, 12 * 30 * 24 * 4 - self.seq_len, 12 * 30 * 24 * 4 + 4 * 30 * 24 * 4 - self.seq_len]
         border2s = [12 * 30 * 24 * 4, 12 * 30 * 24 * 4 + 4 * 30 * 24 * 4, 12 * 30 * 24 * 4 + 8 * 30 * 24 * 4]
+        read_rows = border2s[self.set_type] if self.set_type < 2 else None
+        df_raw = pd.read_csv(os.path.join(self.root_path,
+                                          self.data_path), nrows=read_rows)
+
         border1 = border1s[self.set_type]
         border2 = border2s[self.set_type]
+        self.window_start_offset = int(border1)
+        self.window_end_offset = int(border2)
 
         if self.features == 'M' or self.features == 'MS':
             cols_all = list(df_raw.columns[1:])
@@ -291,6 +301,8 @@ class Dataset_Custom(Dataset):
         border2s = [num_train, num_train + num_vali, len(df_raw)]
         border1 = border1s[self.set_type]
         border2 = border2s[self.set_type]
+        self.window_start_offset = int(border1)
+        self.window_end_offset = int(border2)
 
         if self.features == 'M' or self.features == 'MS':
             cols_all = list(df_raw.columns[1:])

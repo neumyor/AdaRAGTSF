@@ -1,0 +1,32 @@
+experiment:
+  id: MCG-OPT1-TARGET-RAG
+  base_experiment_dir: ./outputs/model_conditioned_gap_poc/MCG-POC-ETTh1/bc55c60c0574
+  seed: 2026
+
+split:
+  development_fraction: 0.50
+  embargo_windows: 120
+
+selection:
+  budget: 732
+  use_late_snapshots: 3
+  score: coverage_x_late_drift
+
+retrieval:
+  topk: 8
+  min_neighbors: 4
+  consensus_quantile: 0.80
+  correction_norm_quantile: 0.95
+  beta_grid: [0.25, 0.50, 0.75, 1.00]
+
+offline_gates:
+  min_pseudo_label_improvement: 0.02
+  min_confirmation_coverage_gain: 0.20
+
+confirmation_gates:
+  min_replay_relative_improvement: 0.005
+  min_recovery_fraction: 0.20
+  max_overall_mae_degradation: 0.005
+
+output:
+  root: ./outputs/model_conditioned_gap_optimization

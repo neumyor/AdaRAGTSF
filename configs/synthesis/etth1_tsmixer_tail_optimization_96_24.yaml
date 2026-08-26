@@ -1,0 +1,75 @@
+experiment:
+  id: SYN-E1D
+  dataset_label: ETTh1
+  seeds: [2024, 2025, 2026]
+  selection_seed: 1337
+  role: validation-only mechanism screen; test split is never loaded
+
+base_artifacts:
+  profile: ./outputs/tail_profiles/ETTh1/8dcc3c0aa244/profile.npz
+  experiment: ./outputs/synthesis_runs/SYN-E1C/8dcc3c0aa244
+
+data:
+  data: ETTh1
+  root_path: ./resources/all_datasets/ETT/
+  data_path: ETTh1.csv
+  features: M
+  target: OT
+  freq: h
+  embed: timeF
+  channel_limit: -1
+  augmentation_ratio: 0.0
+
+window:
+  seq_len: 96
+  label_len: 48
+  pred_len: 24
+
+detector:
+  tail_percent: 20.0
+  seasonal_lag: 24
+  validation_development_fraction: 0.5
+  temporal_gap_windows: 120
+  random_forest_trees: 240
+  random_forest_min_samples_leaf: 20
+  random_forest_max_features: 0.5
+  histogram_iterations: 160
+  histogram_leaf_nodes: 15
+  histogram_min_samples_leaf: 40
+  histogram_l2: 10.0
+
+synthesis:
+  train_seed_mask: direct_blocked_oof_hard_top20
+  alpha_candidates: [0.05, 0.10, 0.20]
+  selection_modes: [nearest_history, future_consistent]
+  auxiliary_batch_size: 64
+  auxiliary_loss_weight: 0.25
+
+model:
+  name: TSMixer
+  d_model: 32
+  dropout: 0.1
+  e_layers: 1
+
+training:
+  optimizer: Adam
+  learning_rate: 0.001
+  loss: MSE
+  batch_size: 256
+  eval_batch_size: 512
+  fixed_updates: 1000
+  fixed_update_sampling: shuffled_cycles_without_replacement
+  scheduler: none
+  early_stopping: false
+  torch_num_threads: 4
+
+gate:
+  detector_confirm_spearman_min: 0.20
+  detector_confirm_recall_min: 0.30
+  synthesis_confirm_tail_mae_improvement_vs_real_min_pct: 1.0
+  synthesis_confirm_overall_mae_improvement_vs_real_min_pct: -0.5
+  synthesis_confirm_tail_mae_improvement_vs_replay_min_pct: 0.0
+  positive_seeds_vs_real_min: 2
+
+output:
+  root: ./outputs/synthesis_optimization

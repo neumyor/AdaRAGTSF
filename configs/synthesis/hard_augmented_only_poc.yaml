@@ -1,0 +1,38 @@
+experiment:
+  id: HARD-AUG-ONLY-POC-V1
+  seeds: [2024, 2025, 2026]
+  role: train a standalone forecaster only on the hard-region sample pool
+
+combinations:
+  - dataset: ETTh1
+    model: TSMixer
+    source_config: ./configs/synthesis/consensus_donor_rag_poc.yaml
+    source_artifact: ./outputs/consensus_donor_rag/CDRAG-POC-V1/af7d557603ea/combinations/ETTh1/TSMixer/atlas_and_synthesis.npz
+  - dataset: ETTm2
+    model: TSMixer
+    source_config: ./configs/synthesis/consensus_donor_rag_ettm2_frozen.yaml
+    source_artifact: ./outputs/consensus_donor_rag/CDRAG-FROZEN-ETTM2-V1/cb42ce10fd80/combinations/ETTm2/TSMixer/atlas_and_synthesis.npz
+  - dataset: ETTm2
+    model: SegRNN
+    source_config: ./configs/synthesis/consensus_donor_rag_ettm2_frozen.yaml
+    source_artifact: ./outputs/consensus_donor_rag/CDRAG-FROZEN-ETTM2-V1/cb42ce10fd80/combinations/ETTm2/SegRNN/atlas_and_synthesis.npz
+
+groups: [Full-real, Hard-real-only, Synth-only, Hard+Synth-only]
+
+training:
+  checkpoints: [50, 100, 200, 500, 1000]
+  selection_segment: development
+  selection_metric: detected_hard_mae
+  # This is deliberately identical to the earlier static-augmentation runs.
+  batch_size: 256
+  eval_batch_size: 512
+  learning_rate: 0.001
+  torch_num_threads: 4
+
+evaluation:
+  hard_percent: 20.0
+  primary_hard_definition: anchor_oracle_error_top20
+  deployment_audit_definition: frozen_label_free_risk_top20
+
+output:
+  root: ./outputs/hard_augmented_only_poc

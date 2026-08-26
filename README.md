@@ -53,6 +53,10 @@ RAFLib/
 
 相关文档：
 
+- `docs/MODEL_CONDITIONED_DATA_GAP_LOG.md`：当前模型 × 数据困难区域、RAG 定向增强协议与结果日志（信息锚点）
+- `docs/RAG_AUGMENTATION_RESEARCH_SUMMARY.md`：训练期 RAG 增强为何未能迁移到验证集，以及推理期 RAG 为何有效的易读总结
+- `docs/rag_augmentation_report/REPORT.md`：包含汇总结果与四个具体样本可视化的中文 Matplotlib 报告
+- `docs/RETRIEVAL_AUGMENTED_TAIL_SYNTHESIS_LOG.md`：早期尾部样本合成历史日志
 - `configs/README.md`：配置目录和命名规则
 - `scripts/README.md`：脚本封装约定
 - `tools/README_TOOLS.md`：分析工具说明

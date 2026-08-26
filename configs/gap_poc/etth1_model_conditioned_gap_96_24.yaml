@@ -1,0 +1,72 @@
+experiment:
+  id: MCG-POC-ETTh1
+  seed: 2026
+
+data:
+  data: ETTh1
+  root_path: ./resources/all_datasets/ETT/
+  data_path: ETTh1.csv
+  features: M
+  target: OT
+  freq: h
+  embed: timeF
+  channel_limit: -1
+
+window:
+  seq_len: 96
+  label_len: 48
+  pred_len: 24
+
+atlas:
+  clusters: 20
+  compute_dimensions: 10
+  selected_holes: 4
+  removal_fraction: 0.70
+  max_total_removed_fraction: 0.15
+  min_train_cluster: 150
+  min_validation_cluster: 40
+  knn: 5
+
+models:
+  TSMixer:
+    d_model: 32
+    dropout: 0.1
+    e_layers: 1
+  PatchTST:
+    d_model: 32
+    dropout: 0.1
+    e_layers: 1
+    patch_len: 16
+    stride: 8
+    n_heads: 4
+    d_ff: 64
+    factor: 1
+    activation: gelu
+
+training:
+  fixed_updates: 400
+  batch_size: 256
+  eval_batch_size: 512
+  learning_rate: 0.001
+  auxiliary_batch_size: 64
+  auxiliary_loss_weight: 0.05
+  snapshot_fractions: [0.2, 0.4, 0.6, 0.8, 1.0]
+  torch_num_threads: 4
+
+retrieval:
+  topk: 8
+  synthesis_budget_fraction: 0.10
+  candidate_multiplier: 4
+  alpha_min: 0.05
+  alpha_max: 0.15
+  residual_neighbor_weight: 0.50
+  strict_complete_window_causal: true
+
+gates:
+  min_region_spearman: 0.40
+  min_coverage_gain: 0.20
+  min_recovery_fraction: 0.20
+  max_overall_mae_degradation: 0.005
+
+output:
+  root: ./outputs/model_conditioned_gap_poc
